@@ -36,3 +36,19 @@ set_gitbash_env() {
     export "${VAR_NAME}=${VAR_VALUE}"
 }
 # set_gitbash_env MY_VAR my_value
+
+# Windows Terminal New Tab
+newtab() {
+  local cmd=""
+  for arg in "$@"; do
+    if [[ "$arg" == "then" ]]; then
+      cmd+=" &&"
+    else
+      cmd+=" $arg"
+    fi
+  done
+  cmd="${cmd# }"
+
+  MSYS_NO_PATHCONV=1 wt.exe -w 0 new-tab -p "Git Bash" -d "$(pwd -W)" -- \
+    "C:\Program Files\Git\bin\bash.exe" -lc "unset MSYS_NO_PATHCONV\; $cmd\; exec bash -l"
+}
