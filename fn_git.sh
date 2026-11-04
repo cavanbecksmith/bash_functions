@@ -6,6 +6,7 @@ alias pullr='pull_git_repos'
 alias pushr='push_git_repos'
 alias rpoa='repoadd'
 alias rpod='repodel'
+alias rdel='repos_del'
 alias rpot='repos_toggle'
 alias rpint='rpin_toggle'
 alias rpo='repos'
@@ -350,6 +351,171 @@ reposopen(){
     if [ "$1" == "e" ]; then
         open .
     fi
+}
+
+# Bulk delete: pick any number of repos and/or worktrees in one pass (same
+# interaction model as gitm's bulk branch delete), then confirm once and
+# delete all selected folders from disk + their JSON entries + any pins.
+repos_del() {
+    trap 'tput cnorm 2>/dev/null; echo ""; echo "Cancelled."; trap - INT; return 1' INT
+
+    local filter="$1"
+    local jq_cmd
+    jq_cmd=$(_repos_jq) || { echo "❌ jq not found."; trap - INT; return 1; }
+
+    local repos_json="$BASH_FUNCTIONS_DIR/repos.json"
+    local worktrees_json="$BASH_FUNCTIONS_DIR/worktrees.json"
+
+    local entries=() kinds=() p
+    while IFS= read -r p; do
+        [ -n "$filter" ] && { _repos_match "$p" "$filter" || continue; }
+        entries+=("$p"); kinds+=("repo")
+    done < <(_repos_read_json "$repos_json")
+    while IFS= read -r p; do
+        [ -n "$filter" ] && { _repos_match "$p" "$filter" || continue; }
+        entries+=("$p"); kinds+=("worktree")
+    done < <(_repos_read_json "$worktrees_json")
+
+    if [ "${#entries[@]}" -eq 0 ]; then
+        if [ -n "$filter" ]; then
+            echo "📭 No repos or worktrees matching \"$filter\"."
+        else
+            echo "📭 No repos or worktrees found."
+        fi
+        trap - INT
+        return 1
+    fi
+
+    local selected=()
+    for i in "${!entries[@]}"; do selected[$i]=0; done
+    local cursor=0 total="${#entries[@]}"
+
+    _reposdel_render() {
+        if [ "$1" != "first" ]; then
+            printf "\033[%dA" "$((total + 4))"
+        fi
+        echo ""
+        echo "🗑️  Bulk Delete Repos/Worktrees"
+        echo "   ↑/↓ navigate | SPACE toggle | ENTER confirm | q quit"
+        echo ""
+        local i marker pointer tag
+        for i in "${!entries[@]}"; do
+            marker="  "; pointer="  "
+            [ "${selected[$i]}" -eq 1 ] && marker="✅"
+            [ "$i" -eq "$cursor" ] && pointer="▸ "
+            [ "${kinds[$i]}" = "repo" ] && tag="📁" || tag="🌳"
+            _repos_label "${entries[$i]}"
+            printf "\033[K%s%s %s %s\n" "$pointer" "$marker" "$tag" "$_LABEL"
+        done
+    }
+
+    tput civis 2>/dev/null
+    _reposdel_render "first"
+
+    while true; do
+        IFS= read -rsn1 key
+
+        case "$key" in
+            $'\x1b')
+                read -rsn2 -t 0.1 seq
+                case "$seq" in
+                    '[A') ((cursor > 0)) && ((cursor--)) ;;
+                    '[B') ((cursor < total - 1)) && ((cursor++)) ;;
+                esac
+                ;;
+            ' ')
+                if [ "${selected[$cursor]}" -eq 0 ]; then
+                    selected[$cursor]=1
+                else
+                    selected[$cursor]=0
+                fi
+                ;;
+            '')
+                break
+                ;;
+            'q'|'Q')
+                tput cnorm 2>/dev/null
+                echo ""
+                echo "Cancelled."
+                trap - INT
+                return 0
+                ;;
+        esac
+
+        _reposdel_render
+    done
+
+    tput cnorm 2>/dev/null
+    trap - INT
+
+    local to_delete=() to_kind=() i
+    for i in "${!entries[@]}"; do
+        if [ "${selected[$i]}" -eq 1 ]; then
+            to_delete+=("${entries[$i]}")
+            to_kind+=("${kinds[$i]}")
+        fi
+    done
+
+    if [ "${#to_delete[@]}" -eq 0 ]; then
+        echo ""
+        echo "No repos or worktrees selected."
+        return 0
+    fi
+
+    echo ""
+    echo "⚠️⚠️⚠️  WARNING: PERMANENT DELETION ⚠️⚠️⚠️"
+    echo "The following folders will be deleted from disk and removed from their JSON lists:"
+    for i in "${!to_delete[@]}"; do
+        _repos_label "${to_delete[$i]}"
+        if [ "${to_kind[$i]}" = "repo" ]; then
+            echo "   - 📁 repo:     $_LABEL"
+        else
+            echo "   - 🌳 worktree: $_LABEL"
+        fi
+    done
+    echo ""
+    read -rp "Type 'DELETE' to confirm permanent deletion of ${#to_delete[@]} item(s): " confirm
+
+    if [ "$confirm" != "DELETE" ]; then
+        echo "❌ Cancelled. Nothing was deleted."
+        return 0
+    fi
+
+    local target kind tmp
+    for i in "${!to_delete[@]}"; do
+        target="${to_delete[$i]}"
+        kind="${to_kind[$i]}"
+        echo ""
+
+        if [ "$kind" = "worktree" ] && [ -d "$target" ]; then
+            # Any linked worktree can issue "worktree remove" against itself;
+            # it shares the same .git as the main checkout.
+            if ! git -C "$target" worktree remove --force "$target" 2>/dev/null; then
+                git -C "$target" worktree prune 2>/dev/null
+            fi
+        fi
+
+        if [ -d "$target" ]; then
+            rm -rf "$target"
+        fi
+
+        if [ -d "$target" ]; then
+            echo "⚠️  Failed to delete: $target (may be locked by another process)"
+        else
+            echo "✅ Deleted: $target"
+        fi
+
+        tmp=$(mktemp)
+        if [ "$kind" = "repo" ]; then
+            "$jq_cmd" --arg path "$target" 'map(select(. != $path))' "$repos_json" > "$tmp" && mv "$tmp" "$repos_json"
+        else
+            "$jq_cmd" --arg path "$target" 'map(select(. != $path))' "$worktrees_json" > "$tmp" && mv "$tmp" "$worktrees_json"
+        fi
+        _pins_remove "$target" >/dev/null 2>&1
+    done
+
+    echo ""
+    echo "✅ Done. Removed ${#to_delete[@]} item(s)."
 }
 
 # ---------------------------------------------------------------------------
