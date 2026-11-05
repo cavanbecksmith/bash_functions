@@ -23,6 +23,36 @@ function autocommit() {
 	git push
 }
 
+# upstream origin main
+function upstream() {
+	if [[ -z "$1" ]]; then
+		echo "Usage: upstream <remote> [remote-branch]"
+		echo "  Sets the current branch's pull upstream to <remote>/[remote-branch] (defaults to current branch name)."
+		echo "  Example: upstream origin main"
+		return 0
+	fi
+	local branch remote remote_branch
+	branch=$(git symbolic-ref --short HEAD) || return 1
+	remote=${1:-origin}
+	remote_branch=${2:-$branch}
+	git branch --set-upstream-to="$remote/$remote_branch" "$branch"
+}
+
+# downstream origin main
+function downstream() {
+	if [[ -z "$1" ]]; then
+		echo "Usage: downstream <remote> [remote-branch]"
+		echo "  Pushes the current branch to <remote> and sets it as the push target; [remote-branch] defaults to current branch name."
+		echo "  Example: downstream origin main"
+		return 0
+	fi
+	local branch remote remote_branch
+	branch=$(git symbolic-ref --short HEAD) || return 1
+	remote=${1:-origin}
+	remote_branch=${2:-$branch}
+	git push --set-upstream "$remote" "$branch:$remote_branch"
+}
+
 function git_reset(){
     read -p "Sure u want to reset commits? (y/n): " response
 if [[ "$response" == "y" || "$response" == "Y" ]]; then
@@ -2228,4 +2258,79 @@ gitm() {
             ;;
     esac
     trap - INT
+}
+
+grmerge() {
+  local open_pr=false
+  local args=()
+  local arg
+
+  for arg in "$@"; do
+    case "$arg" in
+      -o) open_pr=true ;;
+      -*)
+        echo "Unknown option: $arg" >&2
+        return 1
+        ;;
+      *) args+=("$arg") ;;
+    esac
+  done
+
+  local query="${args[0]:-$(git branch --show-current 2>/dev/null)}"
+  local repo_args=()
+  [ -n "${args[1]}" ] && repo_args=(--repo "${args[1]}")
+
+  if [ -z "$query" ]; then
+    echo "Usage: grmerge [-o] [branch-or-search-text] [owner/repo]" >&2
+    return 1
+  fi
+
+  local fields='number,title,state,isDraft,author,headRefName,baseRefName,updatedAt,url'
+  local filter='.[0] | select(. != null) | [.number, .title, .state, .isDraft, .author.login, .headRefName, .baseRefName, .updatedAt[:10], .url] | @tsv'
+  local pr
+
+  # Look for an exact branch match first
+  pr=$(gh pr list "${repo_args[@]}" --state all --head "$query" --limit 1 \
+    --json "$fields" --jq "$filter") || return 1
+
+  # If there's no match, search the PR text instead
+  if [ -z "$pr" ]; then
+    pr=$(gh pr list "${repo_args[@]}" --state all --search "$query" --limit 1 \
+      --json "$fields" --jq "$filter") || return 1
+  fi
+
+  if [ -z "$pr" ]; then
+    echo "No PR found for '$query'" >&2
+    return 1
+  fi
+
+  local number title state is_draft author head base updated url
+  IFS=$'\t' read -r number title state is_draft author head base updated url <<< "$pr"
+  url="${url%$'\r'}"
+
+  [ "$is_draft" = "true" ] && state="DRAFT"
+
+  # Only use colour when writing to a terminal
+  local colour="" bold="" reset=""
+  if [ -t 1 ]; then
+    bold=$'\033[1m'
+    reset=$'\033[0m'
+    case "$state" in
+      OPEN)   colour=$'\033[32m' ;;  # Green
+      DRAFT)  colour=$'\033[90m' ;;  # Grey
+      MERGED) colour=$'\033[35m' ;;  # Purple
+      CLOSED) colour=$'\033[31m' ;;  # Red
+    esac
+  fi
+
+  printf '%s#%s %s%s\n' "$bold" "$number" "$title" "$reset"
+  printf 'State:   %s%s%s%s\n' "$bold" "$colour" "$state" "$reset"
+  printf 'Author:  %s\n' "$author"
+  printf 'Branch:  %s -> %s\n' "$head" "$base"
+  printf 'Updated: %s\n' "$updated"
+  printf 'URL:     %s\n' "$url"
+
+  if [ "$open_pr" = true ]; then
+    gh pr view "$url" --web
+  fi
 }
