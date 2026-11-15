@@ -10,6 +10,7 @@ alias rdel='repos_del'
 alias rpot='repos_toggle'
 alias rpint='rpin_toggle'
 alias rpo='repos'
+alias ride='repos_ide'
 alias rpoo='reposopen'
 alias rpc='reposcheck'
 alias gc='gclone'
@@ -1143,6 +1144,10 @@ repos() {
     # No-op if the picker already tidied up; catches any abnormal exit from it.
     _repos_pick_cleanup
     return $rc
+}
+
+repos_ide() {
+    repos "$@" && code .
 }
 
 _repos_browse() {
