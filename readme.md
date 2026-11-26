@@ -54,7 +54,7 @@ Run `bunk -h` at any time for the live, auto-generated list. The tables below mi
 
 | File | Commands |
 |---|---|
-| `fn_git.sh` | `autocommit`, `upstream`, `downstream`, `git_reset`, `pull_git_repos`, `push_git_repos`, `repoadd`, `repos_toggle`, `repodel`, `reposopen`, `repos_del`, `repos`, `repos_ide`, `rpin`, `rpin_toggle`, `reposcheck`, `gclone`, `reponew`, `lazygit`, `worktree`, `greauth`, `gits`, `gitm` |
+| `fn_git.sh` | `autocommit`, `upstream`, `downstream`, `git_reset`, `pull_git_repos`, `push_git_repos`, `repoadd`, `repos_toggle`, `repodel`, `reposopen`, `repos_del`, `repos`, `repos_ide`, `repos_git`, `rpin`, `rpin_toggle`, `reposcheck`, `gclone`, `reponew`, `lazygit`, `worktree`, `greauth`, `gits`, `gitm` |
 
 ### Containers & Infrastructure
 

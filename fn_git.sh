@@ -1150,6 +1150,19 @@ repos_ide() {
     repos "$@" && code .
 }
 
+repos_git() {
+    repos "$@" || return
+    local remote url
+    remote=$(git remote) || return
+    [[ $'\n'"$remote"$'\n' == *$'\norigin\n'* ]] && remote=origin
+    url=$(git remote get-url "${remote%%$'\n'*}") || return
+    url=$(printf '%s\n' "$url" | sed -E \
+        -e 's#^ssh://([^@/]+@)?([^/:]+)(:[0-9]+)?/#https://\2/#' \
+        -e 's#^([^@/:]+@)?([^/:]+):([^/].*)$#https://\2/\3#' \
+        -e 's#\.git/?$##')
+    git web--browse "$url"
+}
+
 _repos_browse() {
     local compact="$1" pinned_only="$2" search="$3"
 

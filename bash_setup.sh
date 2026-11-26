@@ -37,6 +37,7 @@ HOME_DIRECTORY="$home_dir"
 CUSTOM_ENTRYPOINT="$entrypoint"
 EDITOR="$editor"
 EDITORS=( "$editor" "nvim" )
+EDITOR_INDEX=0
 NOTES_DIRECTORY="$notes_dir"
 CONTAINER_ENGINE="$container_engine"
 CODING_AGENT="$coding_agent"
@@ -113,13 +114,23 @@ jq_install() {
     "$install_path" --version
 }
 
+_set_editor_index() {
+    local env_file="$BASH_FUNCTION_DIR/.env"
+    if grep -q '^EDITOR_INDEX=' "$env_file"; then
+        sed -i "s|^EDITOR_INDEX=.*|EDITOR_INDEX=$1|" "$env_file"
+    else
+        echo "EDITOR_INDEX=$1" >> "$env_file"
+    fi
+    echo "Editor set to [$1] ${EDITORS[$1]}"
+}
+
 load_editors() {
     # Creates alias's IE ide1, ide2 for different ide configurations
-    # In the editors variable
+    # In the editors variable. Selection is persisted as EDITOR_INDEX in .env
     local count=0
     for i in "${EDITORS[@]}"
     do
-        alias ide$count="export EDITOR_INDEX=$count"
+        alias ide$count="_set_editor_index $count && ref"
         count=$((count+1))
     done
 
