@@ -16,6 +16,7 @@ alias rpc='reposcheck'
 alias gc='gclone'
 alias rpn='reponew'
 alias gfetch='git fetch --all'
+alias commitnv="git commit --no-verify -m $@"
 # alias addr='add_repo'
 
 function autocommit() {
