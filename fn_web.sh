@@ -96,3 +96,18 @@ curl_request() {
     eval $curl_cmd
 }
 
+
+# Usage: urlencode <string>
+#   Percent-encodes everything outside the RFC 3986 unreserved set, byte by
+#   byte, so multibyte UTF-8 input comes out as e.g. %C3%A9.
+urlencode() {
+  local LC_ALL=C s=$1 out= c i
+  for (( i=0; i<${#s}; i++ )); do
+    c=${s:i:1}
+    case $c in
+      [a-zA-Z0-9._~-]) out+=$c ;;
+      *) printf -v c '%%%02X' "'$c"; out+=$c ;;
+    esac
+  done
+  printf '%s' "$out"
+}

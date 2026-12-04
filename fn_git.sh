@@ -2353,3 +2353,70 @@ grmerge() {
     gh pr view "$url" --web
   fi
 }
+
+# ---------------------------------------------------------------------------
+# ghsession
+#
+# Expects the layout `worktree add --nested` produces: a project folder that
+# holds the base checkout and its worktrees side by side, e.g.
+# ~/repos/widget/main and ~/repos/widget/fix/login-bug.
+#
+# Each session link is appended to the queue file as its own line. A separate
+# consumer is meant to take them oldest first (FIFO); nothing here opens them.
+# ---------------------------------------------------------------------------
+
+# Usage: ghsession <project> <base-branch> <new-branch> [prompt] [mode]
+#   1. repos <project>/<base-branch>      stops if there is no such checkout
+#   2. git pull --ff-only origin <base-branch>
+#   3. worktree add <new-branch> --nested  stops if the branch already exists
+#   4. repos <project>/<new-branch>, then pushes the branch to origin
+#   5. appends the Copilot app session link to the queue file
+#   mode: interactive (default), plan or autopilot
+#   Queue file: $GHSESSION_QUEUE, default $BASH_FUNCTIONS_DIR/ghsession_queue.txt
+ghsession() {
+    local usage="usage: ghsession <project> <base-branch> <new-branch> [prompt] [mode]"
+    [[ $# -ge 3 ]] || { echo "$usage" >&2; return 1; }
+    local project=${1%/} base=$2 tip=$3 prompt=${4:-} mode=${5:-interactive}
+    local queue=${GHSESSION_QUEUE:-$BASH_FUNCTIONS_DIR/ghsession_queue.txt}
+    local url repo link
+
+    case $mode in interactive|plan|autopilot) ;; *) echo "ghsession: mode must be interactive, plan or autopilot" >&2; return 1 ;; esac
+    git check-ref-format --branch "$tip" >/dev/null 2>&1 || { echo "ghsession: invalid branch name: $tip" >&2; return 1; }
+
+    # 1. Switch to the base checkout. repos matches substrings, so make sure it
+    #    landed on <project>/<base> and not, say, <other-project>/<base>.
+    repos "$project/$base" || { echo "ghsession: could not change to '$project/$base' with repos" >&2; return 1; }
+    [[ ${PWD,,} == *"/${project,,}/${base,,}" ]] || { echo "ghsession: repos changed to $PWD, expected */$project/$base" >&2; return 1; }
+    [[ $(git branch --show-current 2>/dev/null) == "$base" ]] || { echo "ghsession: $PWD is not on branch '$base'" >&2; return 1; }
+    [[ -z $(git status --porcelain) ]] || { echo "ghsession: $PWD has uncommitted changes, commit or stash first" >&2; return 1; }
+
+    url=$(git remote get-url origin) || return 1
+    repo=$(sed -E 's#/?$##; s#\.git$##; s#.*github\.com[:/]##' <<< "$url")
+    [[ $repo =~ ^[^/]+/[^/]+$ ]] || { echo "ghsession: origin is not a GitHub repo: $url" >&2; return 1; }
+
+    # 2. worktree add would quietly check out an existing branch, so refuse one
+    #    that exists here or on origin before touching anything.
+    git show-ref --verify --quiet "refs/heads/$tip" && { echo "ghsession: branch '$tip' already exists locally" >&2; return 1; }
+    git ls-remote --exit-code --heads origin "refs/heads/$tip" >/dev/null
+    case $? in
+        0) echo "ghsession: branch '$tip' already exists on origin" >&2; return 1 ;;
+        2) ;;
+        *) echo "ghsession: could not check origin for branch '$tip'" >&2; return 1 ;;
+    esac
+
+    # 3. Update the base, then branch the new worktree off it.
+    git pull --ff-only origin "$base" || return 1
+    worktree add "$tip" --nested || return 1
+
+    # 4. Switch to the new worktree and publish the branch.
+    repos "$project/$tip" || { echo "ghsession: could not change to '$project/$tip' with repos" >&2; return 1; }
+    [[ ${PWD,,} == *"/${project,,}/${tip,,}" ]] || { echo "ghsession: repos changed to $PWD, expected */$project/$tip" >&2; return 1; }
+    git push -u origin "$tip" || return 1
+
+    # 5. Queue the session link, one per line.
+    link="ghapp://session/new?repo=$(urlencode "$repo")&branch=$(urlencode "$tip")&mode=$mode"
+    [[ -n $prompt ]] && link+="&prompt=$(urlencode "$prompt")"
+    printf '%s\n' "$link" >> "$queue" || { echo "ghsession: could not write to $queue" >&2; return 1; }
+    echo "$link"
+    echo "🧾 Queued in $queue"
+}

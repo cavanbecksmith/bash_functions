@@ -2,6 +2,7 @@
 repos.json
 worktrees.json
 pins.json
+ghsession_queue.txt
 jq
 jq.exe
 local/*
