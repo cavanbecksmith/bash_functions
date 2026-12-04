@@ -2,3 +2,462 @@ rai() {
     local agent="${CODING_AGENT:-claude}"
     repos && "$agent"
 }
+
+# ===========================================================================
+# GitHub issue -> Copilot session pipeline
+#
+#   ghwatch    Checks the repos in ghwatch.json for open issues assigned to
+#              you and builds a session for each new one. Runs once, or keeps
+#              checking with --watch.
+#   ghissue    Builds the session for one issue by hand.
+#   ghsession  Creates a worktree branch off a freshly pulled base, pushes it
+#              and appends a Copilot app session link to the queue.
+#   ghqueue    Opens queued session links, oldest first.
+#   ghtasks    Lists the task cache.
+#
+# Files in $BASH_FUNCTIONS_DIR, all gitignored:
+#   ghwatch.json         repos to watch (start from ghwatch.example.json)
+#   ghwatch_cache.json   open issues assigned to you and what was done with each
+#   ghsession_queue.txt  session links waiting to be opened, one per line
+#
+# Needs gh (signed in), jq, and repos/worktree from fn_git.sh.
+# ===========================================================================
+
+# Usage: urlencode <string>
+#   Percent-encodes everything outside the RFC 3986 unreserved set, byte by
+#   byte, so multibyte UTF-8 input comes out as e.g. %C3%A9.
+urlencode() {
+  local LC_ALL=C s=$1 out= c i
+  for (( i=0; i<${#s}; i++ )); do
+    c=${s:i:1}
+    case $c in
+      [a-zA-Z0-9._~-]) out+=$c ;;
+      *) printf -v c '%%%02X' "'$c"; out+=$c ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+# jq.exe on Windows ends lines with CRLF, so the CRs are stripped.
+_gh_jq() {
+    [ -n "$_REPOS_JQ" ] || _REPOS_JQ=$(_repos_jq) || { echo "❌ jq is not available." >&2; return 1; }
+    "$_REPOS_JQ" "$@" | tr -d '\r'
+    return "${PIPESTATUS[0]}"
+}
+
+# Usage: _gh_lock <name> [seconds-to-wait]
+#   A mkdir lock in $BASH_FUNCTIONS_DIR. A lock whose owner process has died
+#   is taken over, so a killed watcher doesn't block the next one.
+_gh_lock() {
+    local dir="$BASH_FUNCTIONS_DIR/.$1.lock" wait=${2:-0} pid
+    until mkdir "$dir" 2>/dev/null; do
+        pid=$(cat "$dir/pid" 2>/dev/null)
+        if [[ -n $pid ]] && ! kill -0 "$pid" 2>/dev/null; then
+            rm -f "$dir/pid"
+            rmdir "$dir" 2>/dev/null
+            continue
+        fi
+        (( wait-- > 0 )) || return 1
+        sleep 1
+    done
+    echo "$BASHPID" > "$dir/pid"
+}
+
+_gh_unlock() {
+    local dir="$BASH_FUNCTIONS_DIR/.$1.lock"
+    rm -f "$dir/pid"
+    rmdir "$dir" 2>/dev/null
+}
+
+_gh_open() {
+    # Links are URL-encoded, so a quote means the queue was edited by hand and
+    # would break out of the PowerShell string below.
+    [[ $1 == *"'"* ]] && { echo "ghqueue: refusing a link that contains a quote: $1" >&2; return 1; }
+    if command -v powershell.exe >/dev/null 2>&1; then
+        powershell.exe -NoProfile -Command "Start-Process '$1'"
+    elif command -v xdg-open >/dev/null 2>&1; then
+        xdg-open "$1"
+    elif command -v open >/dev/null 2>&1; then
+        open "$1"
+    else
+        echo "ghqueue: no powershell.exe, xdg-open or open to open links with" >&2
+        return 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# ghsession
+#
+# Expects the layout `worktree add --nested` produces: a project folder that
+# holds the base checkout and its worktrees side by side, e.g.
+# ~/repos/widget/main and ~/repos/widget/fix/12-login-crash.
+# ---------------------------------------------------------------------------
+
+# Usage: ghsession <project> <base-branch> <new-branch> [prompt] [mode]
+#   1. repos <project>/<base-branch>      stops if there is no such checkout
+#   2. git pull --ff-only origin <base-branch>
+#   3. worktree add <new-branch> --nested  stops if the branch already exists
+#   4. repos <project>/<new-branch>, then pushes the branch to origin
+#   5. appends the Copilot app session link to the queue file
+#   mode: interactive (default), plan or autopilot
+#   Queue file: $GHSESSION_QUEUE, default $BASH_FUNCTIONS_DIR/ghsession_queue.txt
+ghsession() {
+    local usage="usage: ghsession <project> <base-branch> <new-branch> [prompt] [mode]"
+    [[ $# -ge 3 ]] || { echo "$usage" >&2; return 1; }
+    local project=${1%/} base=$2 tip=$3 prompt=${4:-} mode=${5:-interactive}
+    local queue=${GHSESSION_QUEUE:-$BASH_FUNCTIONS_DIR/ghsession_queue.txt}
+    local url repo link rc
+
+    case $mode in interactive|plan|autopilot) ;; *) echo "ghsession: mode must be interactive, plan or autopilot" >&2; return 1 ;; esac
+    git check-ref-format --branch "$tip" >/dev/null 2>&1 || { echo "ghsession: invalid branch name: $tip" >&2; return 1; }
+
+    # 1. Switch to the base checkout. repos matches substrings, so make sure it
+    #    landed on <project>/<base> and not, say, <other-project>/<base>.
+    repos "$project/$base" || { echo "ghsession: could not change to '$project/$base' with repos" >&2; return 1; }
+    [[ ${PWD,,} == *"/${project,,}/${base,,}" ]] || { echo "ghsession: repos changed to $PWD, expected */$project/$base" >&2; return 1; }
+    [[ $(git branch --show-current 2>/dev/null) == "$base" ]] || { echo "ghsession: $PWD is not on branch '$base'" >&2; return 1; }
+    [[ -z $(git status --porcelain) ]] || { echo "ghsession: $PWD has uncommitted changes, commit or stash first" >&2; return 1; }
+
+    url=$(git remote get-url origin) || return 1
+    repo=$(sed -E 's#/?$##; s#\.git$##; s#.*github\.com[:/]##' <<< "$url")
+    [[ $repo =~ ^[^/]+/[^/]+$ ]] || { echo "ghsession: origin is not a GitHub repo: $url" >&2; return 1; }
+
+    # 2. worktree add would quietly check out an existing branch, so refuse one
+    #    that exists here or on origin before touching anything.
+    git show-ref --verify --quiet "refs/heads/$tip" && { echo "ghsession: branch '$tip' already exists locally" >&2; return 1; }
+    git ls-remote --exit-code --heads origin "refs/heads/$tip" >/dev/null
+    case $? in
+        0) echo "ghsession: branch '$tip' already exists on origin" >&2; return 1 ;;
+        2) ;;
+        *) echo "ghsession: could not check origin for branch '$tip'" >&2; return 1 ;;
+    esac
+
+    # 3. Update the base, then branch the new worktree off it.
+    git pull --ff-only origin "$base" || return 1
+    worktree add "$tip" --nested || return 1
+
+    # 4. Switch to the new worktree and publish the branch.
+    repos "$project/$tip" || { echo "ghsession: could not change to '$project/$tip' with repos" >&2; return 1; }
+    [[ ${PWD,,} == *"/${project,,}/${tip,,}" ]] || { echo "ghsession: repos changed to $PWD, expected */$project/$tip" >&2; return 1; }
+    git push -u origin "$tip" || return 1
+
+    # 5. Queue the session link, one per line. The lock keeps ghqueue from
+    #    rewriting the file while this appends.
+    link="ghapp://session/new?repo=$(urlencode "$repo")&branch=$(urlencode "$tip")&mode=$mode"
+    [[ -n $prompt ]] && link+="&prompt=$(urlencode "$prompt")"
+    _gh_lock ghqueue 10 || { echo "ghsession: queue is locked, link not queued: $link" >&2; return 1; }
+    printf '%s\n' "$link" >> "$queue"; rc=$?
+    _gh_unlock ghqueue
+    [ "$rc" -eq 0 ] || { echo "ghsession: could not write to $queue" >&2; return 1; }
+    echo "$link"
+    echo "🧾 Queued in $queue"
+}
+
+# ---------------------------------------------------------------------------
+# Issues and the task cache
+# ---------------------------------------------------------------------------
+
+# Usage: _ghissue_plan <owner/repo> <issue-json>
+#   Works out the branch and Copilot prompt for an issue from the GitHub REST
+#   issue JSON. Sets _GHI_NUMBER, _GHI_TITLE, _GHI_URL, _GHI_TYPE,
+#   _GHI_BRANCH and _GHI_PROMPT. The first matching label picks the type.
+_ghissue_plan() {
+    local repo=$1 json=$2 labels body prefix lead slug max=${GHWATCH_BODY_MAX:-1500}
+    _GHI_NUMBER=$(_gh_jq -r '.number' <<< "$json") || return 1
+    [[ $_GHI_NUMBER =~ ^[0-9]+$ ]] || { echo "ghwatch: unreadable issue in $repo" >&2; return 1; }
+    _GHI_TITLE=$(_gh_jq -r '.title' <<< "$json")
+    _GHI_URL=$(_gh_jq -r '.html_url // .url' <<< "$json")
+    body=$(_gh_jq -r '.body // ""' <<< "$json")
+    labels="|$(_gh_jq -r '[.labels[]? | (.name? // .) | ascii_downcase] | join("|")' <<< "$json")|"
+
+    case $labels in
+        *"|bug|"*|*"|defect|"*|*"|regression|"*)
+            _GHI_TYPE=bug;     prefix=fix;   lead="Fix the bug" ;;
+        *"|enhancement|"*|*"|feature|"*|*"|feature request|"*)
+            _GHI_TYPE=feature; prefix=feat;  lead="Implement the feature" ;;
+        *"|documentation|"*|*"|docs|"*)
+            _GHI_TYPE=docs;    prefix=docs;  lead="Make the documentation change" ;;
+        *"|chore|"*|*"|refactor|"*|*"|maintenance|"*)
+            _GHI_TYPE=chore;   prefix=chore; lead="Complete the task" ;;
+        *)
+            _GHI_TYPE=task;    prefix=task;  lead="Complete the task" ;;
+    esac
+
+    slug=$(printf '%s' "$_GHI_TITLE" | LC_ALL=C tr 'A-Z' 'a-z' | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g; s/^-+//' | cut -c1-40 | sed -E 's/-+$//')
+    _GHI_BRANCH="$prefix/$_GHI_NUMBER${slug:+-$slug}"
+
+    # The link carries the prompt, so long bodies are cut; the issue URL is
+    # always included for the full text.
+    (( ${#body} > max )) && body="${body:0:max}"$'\n\n'"(Truncated. The full issue is at the link above.)"
+    _GHI_PROMPT="$lead described in GitHub issue #$_GHI_NUMBER in $repo: $_GHI_TITLE"$'\n'"$_GHI_URL"
+    [[ -n $body ]] && _GHI_PROMPT+=$'\n\n'"$body"
+    return 0
+}
+
+# Usage: _ghwatch_repo_cfg <owner/repo>
+#   Sets _GHW_PROJECT, _GHW_BASE and _GHW_MODE from the repo's ghwatch.json
+#   entry. Missing fields default to the repo's name, main and interactive.
+_ghwatch_repo_cfg() {
+    local repo=$1 cfg="$BASH_FUNCTIONS_DIR/ghwatch.json" entry=""
+    [ -f "$cfg" ] && entry=$(_gh_jq -c --arg r "${repo,,}" 'first(.[] | select((.repo | ascii_downcase) == $r)) // empty' "$cfg")
+    [ -n "$entry" ] || entry='{}'
+    IFS=$'\t' read -r _GHW_PROJECT _GHW_BASE _GHW_MODE < <(
+        _gh_jq -r --arg d "${repo#*/}" '[.project // $d, .base // "main", .mode // "interactive"] | @tsv' <<< "$entry")
+    [ -n "$_GHW_PROJECT" ]
+}
+
+# Usage: _ghtasks_update <jq args...>
+#   Applies a jq filter to the task cache in place. The cache is read on stdin
+#   so callers can end with --args.
+_ghtasks_update() {
+    local cache="$BASH_FUNCTIONS_DIR/ghwatch_cache.json" tmp
+    [ -s "$cache" ] || printf '{"repos":{},"tasks":{}}\n' > "$cache"
+    tmp=$(mktemp) || return 1
+    if _gh_jq "$@" < "$cache" > "$tmp"; then
+        mv "$tmp" "$cache"
+    else
+        rm -f "$tmp"
+        return 1
+    fi
+}
+
+# Usage: _ghtasks_put <owner/repo> <status> [error]
+#   Records the issue last planned by _ghissue_plan.
+_ghtasks_put() {
+    _ghtasks_update --arg k "$1#$_GHI_NUMBER" --arg repo "$1" --argjson n "$_GHI_NUMBER" \
+        --arg title "$_GHI_TITLE" --arg type "$_GHI_TYPE" --arg branch "$_GHI_BRANCH" \
+        --arg url "$_GHI_URL" --arg status "$2" --arg error "${3:-}" --arg at "$(date -u +%FT%TZ)" \
+        '.tasks[$k] = {repo: $repo, number: $n, title: $title, type: $type, branch: $branch,
+                       url: $url, status: $status, error: $error, updated: $at}'
+}
+
+# Usage: ghissue <owner/repo> <number>
+#   Builds the branch and session for one issue, the same way ghwatch would,
+#   and records it in the task cache. Ends in the new worktree.
+ghissue() {
+    [[ $# -eq 2 && $2 =~ ^[0-9]+$ ]] || { echo "usage: ghissue <owner/repo> <number>" >&2; return 1; }
+    local repo=$1 json rc status
+    json=$(gh api "repos/$repo/issues/$2") || return 1
+    _ghissue_plan "$repo" "$json" || return 1
+    _ghwatch_repo_cfg "$repo" || return 1
+    echo "🆕 $repo#$_GHI_NUMBER [$_GHI_TYPE] $_GHI_TITLE -> $_GHI_BRANCH"
+    ghsession "$_GHW_PROJECT" "$_GHW_BASE" "$_GHI_BRANCH" "$_GHI_PROMPT" "$_GHW_MODE"
+    rc=$?
+    status=built; [ "$rc" -eq 0 ] || status=failed
+    if _gh_lock ghwatch 60; then
+        _ghtasks_put "$repo" "$status"
+        _gh_unlock ghwatch
+    else
+        echo "⚠️  ghwatch is busy; $repo#$_GHI_NUMBER was not recorded in the task cache" >&2
+    fi
+    return "$rc"
+}
+
+# ---------------------------------------------------------------------------
+# Watcher
+# ---------------------------------------------------------------------------
+
+# One check of every watched repo. ghwatch runs it in a subshell so the EXIT
+# trap releases the lock however it ends, and ghsession's cd stays inside.
+_ghwatch_poll() {
+    local retry=$1 dry=$2
+    local cfg="$BASH_FUNCTIONS_DIR/ghwatch.json" cache="$BASH_FUNCTIONS_DIR/ghwatch_cache.json"
+    local login repo issues src seeded num issue key status rc err
+    local built=0 failed=0 seen=0 unreachable=0 keys=()
+    local -A st
+
+    [ -f "$cfg" ] || { echo "ghwatch: $cfg not found. Copy ghwatch.example.json there and list your repos." >&2; return 1; }
+    _gh_jq -e 'type == "array"' "$cfg" >/dev/null 2>&1 || { echo "ghwatch: $cfg must be a JSON array of {\"repo\": \"owner/name\", ...}" >&2; return 1; }
+    command -v gh >/dev/null 2>&1 || { echo "ghwatch: gh is not installed" >&2; return 1; }
+    _gh_lock ghwatch || { echo "ghwatch: another ghwatch is already checking" >&2; return 1; }
+    _GHW_ERR=$(mktemp) || return 1
+    trap '_gh_unlock ghwatch; rm -f "$_GHW_ERR"' EXIT
+
+    login=$(gh api user --jq .login 2>"$_GHW_ERR") && [ -n "$login" ] ||
+        { echo "ghwatch: could not get your GitHub login: $(tail -n 1 "$_GHW_ERR")" >&2; return 1; }
+
+    echo "🔄 [$(date +%H:%M:%S)] ghwatch: checking issues assigned to $login"
+    while IFS= read -r -u 7 repo; do
+        [ -n "$repo" ] || continue
+        _ghwatch_repo_cfg "$repo" || continue
+        if ! issues=$(gh api -X GET "repos/$repo/issues" -f assignee="$login" -f state=open \
+                -f per_page=100 --paginate 2>"$_GHW_ERR"); then
+            # Leave this repo's cache alone: a failed fetch is not a closed issue.
+            echo "⚠️  $repo: could not list issues: $(tail -n 1 "$_GHW_ERR")" >&2
+            unreachable=$((unreachable + 1))
+            continue
+        fi
+
+        src=$cache; [ -f "$cache" ] || src=/dev/null
+        st=()
+        while IFS=$'\t' read -r key status; do st[$key]=$status; done < <(
+            _gh_jq -r --arg repo "$repo" '(.tasks // {})[] | select(.repo == $repo) | ["\(.repo)#\(.number)", .status] | @tsv' < "$src")
+        seeded=$(_gh_jq -r --arg repo "$repo" '(.repos // {}) | has($repo)' < "$src")
+
+        keys=()
+        while IFS=$'\t' read -r -u 8 num issue; do
+            key="$repo#$num"
+            keys+=("$key")
+            status=${st[$key]:-}
+
+            # First check of this repo: what's already assigned is a backlog,
+            # not something that just came in. Record it without building.
+            if [ "$seeded" != true ]; then
+                [ -n "$status" ] && continue
+                _ghissue_plan "$repo" "$issue" || continue
+                seen=$((seen + 1))
+                if [ "$dry" = 1 ]; then echo "👀 would record $key as already seen"; else _ghtasks_put "$repo" seen; fi
+                continue
+            fi
+
+            [[ -z $status || ( $status == failed && $retry == 1 ) ]] || continue
+            _ghissue_plan "$repo" "$issue" || continue
+            if [ "$dry" = 1 ]; then
+                echo "🆕 would build $key [$_GHI_TYPE] $_GHI_TITLE -> $_GHI_BRANCH"
+                continue
+            fi
+
+            echo "🆕 $key [$_GHI_TYPE] $_GHI_TITLE -> $_GHI_BRANCH"
+            : > "$_GHW_ERR"
+            # stdout goes straight through; stderr is also kept so the last
+            # error line can be stored with a failed task. stdin is /dev/null
+            # so nothing (a repos picker, a git prompt) can wait on input.
+            {
+                ( ghsession "$_GHW_PROJECT" "$_GHW_BASE" "$_GHI_BRANCH" "$_GHI_PROMPT" "$_GHW_MODE" ) \
+                    </dev/null 7<&- 8<&- 2>&1 1>&3 | tee -a "$_GHW_ERR" >&2
+                rc=${PIPESTATUS[0]}
+            } 3>&1
+            if [ "$rc" -eq 0 ]; then
+                _ghtasks_put "$repo" built
+                built=$((built + 1))
+            else
+                err=$(grep -v '^[[:space:]]*$' "$_GHW_ERR" | tail -n 1)
+                _ghtasks_put "$repo" failed "$err"
+                failed=$((failed + 1))
+            fi
+        done 8< <(_gh_jq -r '.[] | select(.pull_request | not) | "\(.number)\t\(tojson)"' <<< "$issues")
+
+        [ "$dry" = 1 ] && continue
+        [ "$seeded" = true ] || _ghtasks_update --arg repo "$repo" --arg at "$(date -u +%FT%TZ)" '.repos[$repo] = {since: $at}'
+        # Only open issues assigned to you are active; drop the rest.
+        _ghtasks_update --arg repo "$repo" \
+            '.tasks = ((.tasks // {}) | with_entries(select(.value.repo != $repo or (.key as $k | any($ARGS.positional[]; . == $k)))))' \
+            --args "${keys[@]}"
+    done 7< <(_gh_jq -r '.[].repo // empty' "$cfg")
+
+    echo "✅ ghwatch: $built built, $failed failed, $seen existing recorded as seen"
+    [ "$unreachable" -gt 0 ] && echo "⚠️  $unreachable repo(s) could not be checked" >&2
+    [ "$seen" -gt 0 ] && echo "   Build one of those by hand with: ghissue <owner/repo> <number>"
+    [ "$failed" -eq 0 ] && [ "$unreachable" -eq 0 ]
+}
+
+# Usage: ghwatch [-w|--watch [seconds]] [-r|--retry] [-o|--open] [-n|--dry-run]
+ghwatch() {
+    local every=0 retry=0 dry=0 open=0 rc
+    while [ $# -gt 0 ]; do
+        case $1 in
+            -w|--watch)
+                every=300
+                [[ ${2:-} =~ ^[0-9]+$ ]] && { every=$2; shift; } ;;
+            -r|--retry)   retry=1 ;;
+            -o|--open)    open=1 ;;
+            -n|--dry-run) dry=1 ;;
+            -h|--help)
+                cat <<'EOF'
+Usage: ghwatch [-w|--watch [seconds]] [-r|--retry] [-o|--open] [-n|--dry-run]
+
+Checks the repos in ghwatch.json for open issues assigned to you. Each new one
+gets a worktree branch and a queued Copilot session link (see ghsession).
+
+  -w, --watch [s]  Keep checking every s seconds (default 300) until Ctrl-C
+  -r, --retry      Try failed issues again (first check only)
+  -o, --open       Open queued session links after each check (ghqueue all)
+  -n, --dry-run    Show what would happen without building or caching
+  -h, --help       Show this help
+
+The first check of a repo records the issues already assigned to you as seen
+and builds nothing. After that, only newly assigned issues get branches. Build
+an older one by hand with: ghissue <owner/repo> <number>
+
+The issue's label sets the branch prefix:
+  bug, defect, regression          -> fix/<number>-<title>
+  enhancement, feature             -> feat/...
+  documentation, docs              -> docs/...
+  chore, refactor, maintenance     -> chore/...
+  anything else                    -> task/...
+EOF
+                return 0 ;;
+            *) echo "ghwatch: unknown option: $1 (see ghwatch --help)" >&2; return 1 ;;
+        esac
+        shift
+    done
+
+    while true; do
+        ( _ghwatch_poll "$retry" "$dry" )
+        rc=$?
+        [ "$open" = 1 ] && [ "$dry" != 1 ] && ghqueue all
+        [ "$every" -gt 0 ] || return "$rc"
+        retry=0
+        echo "💤 Next check in ${every}s (Ctrl-C to stop)"
+        sleep "$every"
+    done
+}
+
+# Usage: ghtasks
+#   Lists the task cache: open issues assigned to you in watched repos.
+ghtasks() {
+    local cache="$BASH_FUNCTIONS_DIR/ghwatch_cache.json" status key type branch title err icon n=0
+    while IFS=$'\t' read -r status key type branch title err; do
+        case $status in
+            built)  icon="✅" ;;
+            failed) icon="❌" ;;
+            seen)   icon="👀" ;;
+            *)      icon="• " ;;
+        esac
+        printf '%s %-6s %-28s %-8s %s  %s\n' "$icon" "$status" "$key" "$type" "$branch" "$title"
+        [[ $status == failed && -n $err ]] && printf '   ↳ %s\n' "$err"
+        n=$((n + 1))
+    done < <([ -f "$cache" ] && _gh_jq -r '(.tasks // {}) | to_entries | sort_by(.value.repo, .value.number)[] | .value
+        | [.status, "\(.repo)#\(.number)", .type, .branch, .title, (.error // "")] | @tsv' "$cache")
+    [ "$n" -gt 0 ] || echo "📭 No tasks yet. Run ghwatch to check for assigned issues."
+}
+
+# Usage: ghqueue [list|next|all]
+#   list (default)  show queued session links, oldest first
+#   next            open the oldest link and remove it from the queue
+#   all             open every link, oldest first
+ghqueue() {
+    local queue=${GHSESSION_QUEUE:-$BASH_FUNCTIONS_DIR/ghsession_queue.txt}
+    case ${1:-list} in
+        list|ls)
+            if [ -s "$queue" ]; then nl -w2 -s'. ' "$queue"; else echo "📭 The session queue is empty."; fi ;;
+        next)
+            _ghqueue_pop "$queue" ;;
+        all)
+            while [ -s "$queue" ]; do _ghqueue_pop "$queue" || return 1; done ;;
+        *)
+            echo "usage: ghqueue [list|next|all]" >&2
+            return 1 ;;
+    esac
+}
+
+# Opens the oldest queued link and removes it once it has opened.
+_ghqueue_pop() {
+    local queue=$1 link tmp rc=0
+    _gh_lock ghqueue 10 || { echo "ghqueue: the queue is locked by another process" >&2; return 1; }
+    if [ ! -s "$queue" ]; then
+        _gh_unlock ghqueue
+        echo "📭 The session queue is empty."
+        return 0
+    fi
+    link=$(head -n 1 "$queue" | tr -d '\r')
+    if [ -n "$link" ]; then
+        echo "🚀 Opening $link"
+        _gh_open "$link" || rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        tmp=$(mktemp) && tail -n +2 "$queue" > "$tmp" && mv "$tmp" "$queue" || rc=1
+    fi
+    _gh_unlock ghqueue
+    return "$rc"
+}

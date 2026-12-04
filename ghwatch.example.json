@@ -1,0 +1,3 @@
+[
+	{ "repo": "your-user/your-repo", "project": "your-repo", "base": "main", "mode": "interactive" }
+]

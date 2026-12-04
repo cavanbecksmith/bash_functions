@@ -2,7 +2,10 @@
 repos.json
 worktrees.json
 pins.json
+ghwatch.json
+ghwatch_cache.json
 ghsession_queue.txt
+.*.lock
 jq
 jq.exe
 local/*
