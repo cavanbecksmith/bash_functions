@@ -904,7 +904,8 @@ _repos_pick() {
     [ "$_P_H" -lt 1 ] && _P_H=1
 
     local prompt buf=""
-    prompt='↑↓←→ move · Enter open · p pin · q/Ctrl-C quit  '
+    # Other pickers built on this one (ghqueue) set _PICK_PROMPT to their own keys.
+    prompt=${_PICK_PROMPT:-'↑↓←→ move · Enter open · p pin · q/Ctrl-C quit  '}
 
     # Already in cbreak mode means we are looping back in after a pin toggle.
     # Re-capturing here would save cbreak as the "original" settings and the

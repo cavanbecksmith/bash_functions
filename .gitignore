@@ -4,6 +4,7 @@ worktrees.json
 pins.json
 ghwatch.json
 ghwatch_cache.json
+ghsession_queue.json
 ghsession_queue.txt
 .*.lock
 jq

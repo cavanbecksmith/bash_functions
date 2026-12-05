@@ -1,6 +1,6 @@
 # GitHub issue pipeline
 
-The pipeline in `fn_ai.sh` turns GitHub issues assigned to you into Copilot app sessions. Each issue gets its own local branch and a place in a queue. You review the queue like a to-do list, and nothing is pushed until you say yes to it there.
+The pipeline in `fn_ai.sh` turns GitHub issues assigned to you into Copilot app sessions. Each issue gets its own local branch and a place in a queue. You pick sessions from the queue like a to-do list, and nothing is pushed until you say yes to it there.
 
 ```mermaid
 flowchart LR
@@ -8,9 +8,9 @@ flowchart LR
     B --> C[Label sets the branch name<br/>Issue text becomes the prompt]
     C --> D[ghsession builds the branch locally]
     D --> E[(Queued for review)]
-    E --> F[ghqueue shows the details<br/>and asks you]
+    E --> F[Pick a session in ghqueue<br/>to see its details]
     F -->|yes| G[Push the branch<br/>and open it in Copilot]
-    F -->|later / drop| E
+    F -->|back / drop| E
 ```
 
 ## How it works
@@ -24,8 +24,8 @@ flowchart LR
 
    It stops if the checkout has uncommitted changes, or the branch already exists locally or on GitHub.
 5. **Record.** The cache marks the issue as built, or failed with the error. Issues that are closed or unassigned are removed from the cache.
-6. **Queue.** The session is added to the end of `ghsession_queue.txt`, together with the branch's folder and base. Nothing has been pushed yet.
-7. **Review.** `ghqueue next` or `ghqueue all` goes through the queue oldest first. For each session it shows the details and asks before pushing the branch and opening the session (see [Reviewing the queue](#reviewing-the-queue)).
+6. **Queue.** The session is added to the end of `ghsession_queue.json`, with the branch's folder, base, mode, prompt and link. Nothing has been pushed yet.
+7. **Review.** `ghqueue` opens a picker over the queue, oldest first. Choosing a session shows its details, then asks before pushing the branch and opening the session (see [Reviewing the queue](#reviewing-the-queue)).
 
 | Label | Branch |
 |---|---|
@@ -47,7 +47,7 @@ The first matching row wins, so an issue labelled both `bug` and `enhancement` b
 | `ghissue <owner/repo> <number>` | Builds one issue by hand, then leaves you in the new branch's folder |
 | `ghsession <project> <base> <branch> [prompt] [mode]` | Builds a local branch and queues its session, without needing an issue |
 | `ghtasks` | Lists the cached issues with their branch and status: built (local, queued), opened (pushed and opened) or failed (with the error) |
-| `ghqueue [list\|next\|all]` | Lists the queue, reviews the oldest session, or reviews them all in order |
+| `ghqueue [list]` | Opens a picker over the queue to review sessions one at a time, or just prints it with `list` |
 
 ## Setup
 
@@ -81,7 +81,16 @@ With the single layout, every build switches that folder to the new branch, and 
 
 ## Reviewing the queue
 
-`ghqueue` lists what's waiting. `ghqueue next` reviews the oldest session, and `ghqueue all` reviews them all in order. Each review shows something like:
+`ghqueue` opens a picker over the sessions waiting for review, oldest first:
+
+```
+🧾 Sessions waiting for review, oldest first
+ 1. your-user/widget  fix/12-login-crashes-on-safari  (#12 Login crashes on Safari)
+ 2. your-user/widget  feat/14-dark-mode  (#14 Dark mode)
+↑↓ move · Enter or a number for details · q quit
+```
+
+Move with the arrow keys, or type a session's number, and press Enter to see its details:
 
 ```
 ── 1 of 2 ────────────────────────────────────────
@@ -93,26 +102,29 @@ Branch:  fix/12-login-crashes-on-safari  at 1a2b3c4 Merge pull request #11
          0 commit(s) ahead of main, not on origin yet
 Folder:  /c/Users/you/repos/widget/fix/12-login-crashes-on-safari
 Mode:    interactive
+Queued:  2026-12-05 14:31
 Prompt:  Fix the bug described in GitHub issue #12 in your-user/widget: Login crashes on Safari
          https://github.com/your-user/widget/issues/12
          (6 more lines)
 Link:    ghapp://session/new?repo=your-user%2Fwidget&branch=fix%2F12-login-crashes-on-safari&mode=…
-Push fix/12-login-crashes-on-safari to origin and open the session? [y]es / [n]o, later / [d]rop / [q]uit:
+Push fix/12-login-crashes-on-safari to origin and open the session? [y]es · [d]rop · [b]ack (Backspace) · [q]uit:
 ```
 
 | Answer | What happens |
 |---|---|
 | `y` | Pushes the branch from its folder (`git push -u origin <branch>`), then opens the session and removes it from the queue. If the push or the open fails, it stays queued. |
-| `n` | Leaves it in the queue for later. |
 | `d` | Removes it from the queue. The local branch stays. |
-| `q` | Stops the review; everything left stays queued. |
+| Backspace, `b` or Escape | Goes back to the list, with the same session still highlighted. It stays queued. |
+| `q` | Stops; everything left stays queued. |
+
+After `y` or `d` you're back at the list, until the queue is empty or you quit. A key answers straight away, without Enter. In a terminal that can't show the picker, or with `REPOS_TUI=0`, you type the session's number and your answer, each followed by Enter, and `b` goes back.
 
 Warnings appear in the details when something looks wrong: the folder or branch is missing, origin already has the branch at a different commit, or origin can't be reached.
 
 ## Running it
 
 - `ghwatch --watch` checks every 5 minutes until you press Ctrl-C. For every 2 minutes, use `ghwatch --watch 120`. Leave it running in a spare terminal tab.
-- Sessions are never pushed or opened automatically. Work through them with `ghqueue next` or `ghqueue all` when you're ready.
+- Sessions are never pushed or opened automatically. Work through them with `ghqueue` when you're ready.
 - `ghwatch` returns non-zero when a build fails or a repo can't be checked.
 
 Opening a session only hands its link to the operating system (`Start-Process` on Windows, `xdg-open` or `open` elsewhere). The Copilot app decides what happens next. A session leaves the queue once the push and the open command both succeed, even if the app didn't start a session.
@@ -125,8 +137,25 @@ All of these live in `$BASH_FUNCTIONS_DIR` and are gitignored.
 |---|---|
 | `ghwatch.json` | The repos to watch |
 | `ghwatch_cache.json` | The open issues assigned to you, and what was done with each |
-| `ghsession_queue.txt` | Sessions waiting for review, oldest first. One per line: the link, the branch's folder and the base, separated by tabs |
+| `ghsession_queue.json` | Sessions waiting for review, oldest first (see below) |
 | `.ghwatch.lock`, `.ghqueue.lock` | Locks that stop two runs from working on the same thing at once |
+
+Each session in `ghsession_queue.json` looks like this:
+
+```json
+{
+	"repo": "your-user/widget",
+	"branch": "fix/12-login-crashes-on-safari",
+	"base": "main",
+	"folder": "/c/Users/you/repos/widget/fix/12-login-crashes-on-safari",
+	"mode": "interactive",
+	"prompt": "Fix the bug described in GitHub issue #12 in your-user/widget: …",
+	"link": "ghapp://session/new?repo=your-user%2Fwidget&branch=…",
+	"queued": "2026-12-05T14:31:07Z"
+}
+```
+
+`folder` is where the branch is pushed from, and `link` is what opens the session. Earlier versions kept the queue as lines of text in `ghsession_queue.txt`. The first `ghqueue` or `ghsession` after updating moves those sessions to the front of `ghsession_queue.json` and deletes the text file.
 
 ## Things to know
 
@@ -138,6 +167,6 @@ All of these live in `$BASH_FUNCTIONS_DIR` and are gitignored.
 - **Without the issue number, matching titles collide.** With `"branch_number": false`, two issues titled the same get the same branch name, and the second fails with "already exists".
 - **A returning issue is treated as new.** If an issue is closed or unassigned and later comes back, it's built again. That attempt fails if its old branch still exists.
 - **Adding a repo to `ghwatch.json` later** builds a branch for every issue already assigned to you there.
-- **Editing the cache by hand.** If `ghwatch_cache.json` stops being valid JSON, for example because a comma was left before a closing `}`, every command stops and names the broken line. Fix that line, or delete the file to start over. Starting over treats every issue assigned to you as new, so the ones already built fail with "already exists".
+- **Editing the cache or the queue by hand.** If `ghwatch_cache.json` or `ghsession_queue.json` stops being valid JSON, for example because a comma was left before a closing `}` or `]`, every command stops and names the broken line. Fix that line, or delete the file to start over. Starting over on the cache treats every issue assigned to you as new, so the ones already built fail with "already exists". Starting over on the queue empties it; the branches stay on your machine.
 - **`ghissue` runs in your shell.** It leaves you in the new branch's folder. `ghwatch` runs each build separately, so your terminal stays where it was.
 - **Issue text becomes Copilot's instructions.** Anyone whose issue gets assigned to you is writing part of that session's prompt. Use `interactive` or `plan` rather than `autopilot` for repos where other people file issues.
