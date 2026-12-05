@@ -1,14 +1,16 @@
 # GitHub issue pipeline
 
-The pipeline in `fn_ai.sh` turns GitHub issues assigned to you into Copilot app sessions. Each session gets its own worktree branch.
+The pipeline in `fn_ai.sh` turns GitHub issues assigned to you into Copilot app sessions. Each issue gets its own local branch and a place in a queue. You review the queue like a to-do list, and nothing is pushed until you say yes to it there.
 
 ```mermaid
 flowchart LR
     A[Issue assigned to you] --> B[ghwatch notices it]
     B --> C[Label sets the branch name<br/>Issue text becomes the prompt]
-    C --> D[ghsession builds the branch]
-    D --> E[(Link added to the queue)]
-    E --> F[ghqueue opens it in Copilot]
+    C --> D[ghsession builds the branch locally]
+    D --> E[(Queued for review)]
+    E --> F[ghqueue shows the details<br/>and asks you]
+    F -->|yes| G[Push the branch<br/>and open it in Copilot]
+    F -->|later / drop| E
 ```
 
 ## How it works
@@ -17,13 +19,13 @@ flowchart LR
 2. **Check for new issues.** Each issue is looked up in the task cache (`ghwatch_cache.json`). Issues already in the cache are skipped.
 3. **Plan.** The issue's label picks the branch name (see the table below). The issue's title, link and body become the Copilot prompt. Bodies longer than 1500 characters are cut, and the link stays in the prompt so the full text is always reachable.
 4. **Build.** `ghsession` finds the repo's checkout and creates the branch in one of two ways, depending on how the repo is laid out (see [Checkout layouts](#checkout-layouts)):
-   - **Worktree:** `git pull` → `worktree add <branch> --nested` → move into the new worktree → `git push`
-   - **Single:** `git switch <base>` → `git pull` → `git switch -c <branch>` → `git push`
+   - **Worktree:** `git pull` → `worktree add <branch> --nested` → move into the new worktree
+   - **Single:** `git switch <base>` → `git pull` → `git switch -c <branch>`
 
    It stops if the checkout has uncommitted changes, or the branch already exists locally or on GitHub.
 5. **Record.** The cache marks the issue as built, or failed with the error. Issues that are closed or unassigned are removed from the cache.
-6. **Queue.** The Copilot session link is added to the end of `ghsession_queue.txt`.
-7. **Open.** `ghqueue` opens links oldest first and removes each one once it has opened.
+6. **Queue.** The session is added to the end of `ghsession_queue.txt`, together with the branch's folder and base. Nothing has been pushed yet.
+7. **Review.** `ghqueue next` or `ghqueue all` goes through the queue oldest first. For each session it shows the details and asks before pushing the branch and opening the session (see [Reviewing the queue](#reviewing-the-queue)).
 
 | Label | Branch |
 |---|---|
@@ -41,11 +43,11 @@ The first matching row wins, so an issue labelled both `bug` and `enhancement` b
 
 | Command | What it does |
 |---|---|
-| `ghwatch [--watch [seconds]] [--retry] [--open] [--dry-run]` | Checks for new assigned issues and builds each one |
-| `ghissue <owner/repo> <number>` | Builds one issue by hand, then moves you into its worktree |
-| `ghsession <project> <base> <branch> [prompt] [mode]` | Builds a branch and queues its session link, without needing an issue |
-| `ghtasks` | Lists the cached issues with their branch and status: built, failed (with the error) or seen |
-| `ghqueue [list\|next\|all]` | Lists queued links, opens the oldest one, or opens them all in order |
+| `ghwatch [--watch [seconds]] [--retry] [--dry-run]` | Checks for new assigned issues and builds a local branch for each one |
+| `ghissue <owner/repo> <number>` | Builds one issue by hand, then leaves you in the new branch's folder |
+| `ghsession <project> <base> <branch> [prompt] [mode]` | Builds a local branch and queues its session, without needing an issue |
+| `ghtasks` | Lists the cached issues with their branch and status: built (local, queued), opened (pushed and opened), failed (with the error) or seen |
+| `ghqueue [list\|next\|all]` | Lists the queue, reviews the oldest session, or reviews them all in order |
 
 ## Setup
 
@@ -77,13 +79,43 @@ The worktree layout is checked first. Folders are matched on whole names at the 
 
 With the single layout, every build switches that folder to the new branch, and it stays there afterwards. The next build switches it back to `base` first, so it fails while you have uncommitted work in that folder. Use the worktree layout if you also work in the repo yourself.
 
+## Reviewing the queue
+
+`ghqueue` lists what's waiting. `ghqueue next` reviews the oldest session, and `ghqueue all` reviews them all in order. Each review shows something like:
+
+```
+── 1 of 2 ────────────────────────────────────────
+Issue:   #12 Login crashes on Safari
+         https://github.com/your-user/widget/issues/12
+Repo:    your-user/widget
+Remote:  https://github.com/your-user/widget.git
+Branch:  fix/12-login-crashes-on-safari  at 1a2b3c4 Merge pull request #11
+         0 commit(s) ahead of main, not on origin yet
+Folder:  /c/Users/you/repos/widget/fix/12-login-crashes-on-safari
+Mode:    interactive
+Prompt:  Fix the bug described in GitHub issue #12 in your-user/widget: Login crashes on Safari
+         https://github.com/your-user/widget/issues/12
+         (6 more lines)
+Link:    ghapp://session/new?repo=your-user%2Fwidget&branch=fix%2F12-login-crashes-on-safari&mode=…
+Push fix/12-login-crashes-on-safari to origin and open the session? [y]es / [n]o, later / [d]rop / [q]uit:
+```
+
+| Answer | What happens |
+|---|---|
+| `y` | Pushes the branch from its folder (`git push -u origin <branch>`), then opens the session and removes it from the queue. If the push or the open fails, it stays queued. |
+| `n` | Leaves it in the queue for later. |
+| `d` | Removes it from the queue. The local branch stays. |
+| `q` | Stops the review; everything left stays queued. |
+
+Warnings appear in the details when something looks wrong: the folder or branch is missing, origin already has the branch at a different commit, or origin can't be reached.
+
 ## Running it
 
 - `ghwatch --watch` checks every 5 minutes until you press Ctrl-C. For every 2 minutes, use `ghwatch --watch 120`. Leave it running in a spare terminal tab.
-- Without `--open`, opening sessions is manual: run `ghqueue next` or `ghqueue all`. With `ghwatch --watch --open`, every queued link is opened after each check.
+- Sessions are never pushed or opened automatically. Work through them with `ghqueue next` or `ghqueue all` when you're ready.
 - `ghwatch` returns non-zero when a build fails or a repo can't be checked.
 
-Opening a link only hands it to the operating system (`Start-Process` on Windows, `xdg-open` or `open` elsewhere). The Copilot app decides what happens next. A link is removed from the queue once the open command succeeds, so it's removed even if the app didn't start a session.
+Opening a session only hands its link to the operating system (`Start-Process` on Windows, `xdg-open` or `open` elsewhere). The Copilot app decides what happens next. A session leaves the queue once the push and the open command both succeed, even if the app didn't start a session.
 
 ## Files
 
@@ -93,15 +125,16 @@ All of these live in `$BASH_FUNCTIONS_DIR` and are gitignored.
 |---|---|
 | `ghwatch.json` | The repos to watch |
 | `ghwatch_cache.json` | The open issues assigned to you, and what was done with each |
-| `ghsession_queue.txt` | Session links waiting to be opened, one per line, oldest first |
+| `ghsession_queue.txt` | Sessions waiting for review, oldest first. One per line: the link, the branch's folder and the base, separated by tabs |
 | `.ghwatch.lock`, `.ghqueue.lock` | Locks that stop two runs from working on the same thing at once |
 
 ## Things to know
 
 - **Failed issues aren't retried automatically.** Fix the cause, then run `ghwatch --retry`.
-- **A half-finished build leaves things behind.** If a build stops partway (for example, the push fails), the branch it already created makes every later attempt fail with "already exists". Remove it, also delete the branch on GitHub if it was pushed, then retry:
+- **A half-finished build leaves things behind.** If a build stops after creating the branch, that branch makes every later attempt fail with "already exists". Remove it, then retry:
   - Worktree layout: `wtr <branch>` from the base checkout
   - Single layout: `git switch <base> && git branch -D <branch>`
+- **Dropping a session keeps its branch.** `d` only removes it from the queue. Delete the branch the same way as above if you don't want it.
 - **Without the issue number, matching titles collide.** With `"branch_number": false`, two issues titled the same get the same branch name, and the second fails with "already exists".
 - **A returning issue is treated as new.** If an issue is closed or unassigned and later comes back, it's built again. That attempt fails if its old branch still exists.
 - **Adding a repo to `ghwatch.json` later** records its current issues as seen, the same as a first run.
