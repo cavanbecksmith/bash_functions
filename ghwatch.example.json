@@ -1,0 +1,4 @@
+[
+	{ "repo": "your-user/your-repo", "project": "your-repo", "base": "main", "mode": "interactive", "branch_number": true },
+	{ "repo": "your-user/other-repo", "project": "other-repo", "base": "main", "mode": "interactive", "branch_number": false }
+]

@@ -87,7 +87,7 @@ Run `bunk -h` at any time for the live, auto-generated list. The tables below mi
 
 | File | Commands |
 |---|---|
-| `fn_ai.sh` | `rai` |
+| `fn_ai.sh` | `rai`, `urlencode`, `ghsession`, `ghissue`, `ghwatch`, `ghtasks`, `ghqueue` |
 | `fn_notes.sh` | `notes`, `ask` |
 | `fn_scraper.sh` | `scrape_youtube_links` |
 
