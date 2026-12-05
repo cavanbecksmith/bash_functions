@@ -127,34 +127,3 @@ Shortcuts defined at the top of `fn_git.sh`:
 | `gc` | `gclone` |
 | `rpn` | `reponew` |
 | `gfetch` | `git fetch --all` |
-## GitHub issue pipeline
-
-`fn_ai.sh` turns GitHub issues assigned to you into Copilot app sessions, each on its own worktree branch.
-
-1. `ghwatch` checks each repo in `ghwatch.json` for open issues assigned to you.
-2. Each new issue goes into the task cache (`ghwatch_cache.json`) and is built with `ghsession`:
-   `repos <project>/<base>` → pull → `worktree add <branch> --nested` → `repos <project>/<branch>` → push.
-3. The issue's label picks the branch prefix, and its title, link and body become the Copilot prompt.
-4. The session link is added to the end of `ghsession_queue.txt`. `ghqueue next` opens the oldest one, and `ghqueue all` opens them all in order.
-
-| Label | Branch |
-|---|---|
-| `bug`, `defect`, `regression` | `fix/<number>-<title>` |
-| `enhancement`, `feature`, `feature request` | `feat/<number>-<title>` |
-| `documentation`, `docs` | `docs/<number>-<title>` |
-| `chore`, `refactor`, `maintenance` | `chore/<number>-<title>` |
-| anything else | `task/<number>-<title>` |
-
-**Setup**
-
-1. Sign in to the GitHub CLI: `gh auth login`.
-2. Copy `ghwatch.example.json` to `ghwatch.json` and list the repos to watch. Each one also needs an entry in `repos.json`. `project` is the folder that holds the repo's worktrees (default: the repo name), `base` is the branch new work starts from (default `main`), and `mode` is the Copilot mode (`interactive`, `plan` or `autopilot`, default `interactive`).
-3. Run `ghwatch --dry-run` to see what it would do, then `ghwatch` once. The first check of a repo records the issues already assigned to you as seen and builds nothing. To build one of those, run `ghissue <owner/repo> <number>`.
-
-**Running it**
-
-- `ghwatch --watch` checks every 5 minutes until Ctrl-C (`ghwatch --watch 120` for every 2 minutes). Leave it running in a spare terminal tab. Add `--open` to open each session as soon as it's built.
-- `ghtasks` shows each cached issue with its branch and status: built, failed (with the error) or seen.
-- A failed issue isn't tried again automatically. Fix the cause, then run `ghwatch --retry`.
-
-The issue body goes straight into the Copilot prompt, so anyone whose issue gets assigned to you is writing part of that session's instructions. Use `interactive` or `plan` rather than `autopilot` for repos where other people file issues.

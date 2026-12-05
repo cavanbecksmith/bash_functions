@@ -21,6 +21,7 @@ rai() {
 #   ghsession_queue.txt  session links waiting to be opened, one per line
 #
 # Needs gh (signed in), jq, and repos/worktree from fn_git.sh.
+# Full guide: docs/github-issue-pipeline.md
 # ===========================================================================
 
 # Usage: urlencode <string>
