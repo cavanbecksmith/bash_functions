@@ -10,8 +10,9 @@ rai() {
 #              you and builds a session for each new one. Runs once, or keeps
 #              checking with --watch.
 #   ghissue    Builds the session for one issue by hand.
-#   ghsession  Creates a worktree branch off a freshly pulled base, pushes it
-#              and appends a Copilot app session link to the queue.
+#   ghsession  Creates a branch off a freshly pulled base (in a new worktree,
+#              or in a single checkout with git switch), pushes it and
+#              appends a Copilot app session link to the queue.
 #   ghqueue    Opens queued session links, oldest first.
 #   ghtasks    Lists the task cache.
 #
@@ -89,16 +90,49 @@ _gh_open() {
 # ---------------------------------------------------------------------------
 # ghsession
 #
-# Expects the layout `worktree add --nested` produces: a project folder that
-# holds the base checkout and its worktrees side by side, e.g.
-# ~/repos/widget/main and ~/repos/widget/fix/12-login-crash.
+# Works with either checkout layout, told apart by what is registered with
+# repos (repos.json or worktrees.json):
+#   worktree  a folder ending in <project>/<base>, e.g. ~/repos/widget/main.
+#             Each new branch gets its own worktree beside it through
+#             `worktree add --nested`, e.g. ~/repos/widget/fix/login-crash.
+#   single    a folder ending in <project>, e.g. ~/repos/widget. New branches
+#             are made in that folder with git switch.
+# Folders are matched on whole names at the end of the path. If more than
+# one matches, set project to a longer path such as repos/widget.
 # ---------------------------------------------------------------------------
 
+# Usage: _ghsession_find <path-ending>
+#   Finds the checkout in repos.json or worktrees.json whose path ends in
+#   /<path-ending>, ignoring case. Sets _GHS_PATH when exactly one matches.
+#   Returns 1 for none, and 2 for several (listed in _GHS_MATCHES).
+_ghsession_find() {
+    local want="/${1,,}" p
+    local -A seen=()
+    want=${want//\\//}
+    _GHS_PATH="" _GHS_MATCHES=()
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        _repos_key "$p"
+        [[ $_KEY == *"$want" && -z ${seen[$_KEY]} ]] || continue
+        seen[$_KEY]=1
+        _repos_norm "$p"
+        [ -d "$_NORM" ] && _GHS_MATCHES+=("$_NORM")
+    done < <(_repos_read_json "$BASH_FUNCTIONS_DIR/repos.json"; _repos_read_json "$BASH_FUNCTIONS_DIR/worktrees.json")
+    case ${#_GHS_MATCHES[@]} in
+        0) return 1 ;;
+        1) _GHS_PATH=${_GHS_MATCHES[0]}; return 0 ;;
+        *) return 2 ;;
+    esac
+}
+
 # Usage: ghsession <project> <base-branch> <new-branch> [prompt] [mode]
-#   1. repos <project>/<base-branch>      stops if there is no such checkout
-#   2. git pull --ff-only origin <base-branch>
-#   3. worktree add <new-branch> --nested  stops if the branch already exists
-#   4. repos <project>/<new-branch>, then pushes the branch to origin
+#   1. finds the checkout (see above) and changes to it; stops if there is
+#      none or it has uncommitted changes
+#   2. stops if <new-branch> already exists, locally or on origin
+#   3. worktree layout: pulls <base-branch>, runs worktree add <new-branch>
+#      --nested and changes into the new worktree
+#      single layout:   git switch <base-branch>, pull, git switch -c <new-branch>
+#   4. pushes the branch to origin
 #   5. appends the Copilot app session link to the queue file
 #   mode: interactive (default), plan or autopilot
 #   Queue file: $GHSESSION_QUEUE, default $BASH_FUNCTIONS_DIR/ghsession_queue.txt
@@ -107,24 +141,43 @@ ghsession() {
     [[ $# -ge 3 ]] || { echo "$usage" >&2; return 1; }
     local project=${1%/} base=$2 tip=$3 prompt=${4:-} mode=${5:-interactive}
     local queue=${GHSESSION_QUEUE:-$BASH_FUNCTIONS_DIR/ghsession_queue.txt}
-    local url repo link rc
+    local url repo link rc layout=""
 
     case $mode in interactive|plan|autopilot) ;; *) echo "ghsession: mode must be interactive, plan or autopilot" >&2; return 1 ;; esac
     git check-ref-format --branch "$tip" >/dev/null 2>&1 || { echo "ghsession: invalid branch name: $tip" >&2; return 1; }
 
-    # 1. Switch to the base checkout. repos matches substrings, so make sure it
-    #    landed on <project>/<base> and not, say, <other-project>/<base>.
-    repos "$project/$base" || { echo "ghsession: could not change to '$project/$base' with repos" >&2; return 1; }
-    [[ ${PWD,,} == *"/${project,,}/${base,,}" ]] || { echo "ghsession: repos changed to $PWD, expected */$project/$base" >&2; return 1; }
-    [[ $(git branch --show-current 2>/dev/null) == "$base" ]] || { echo "ghsession: $PWD is not on branch '$base'" >&2; return 1; }
+    # 1. Find the checkout: <project>/<base> means the worktree layout,
+    #    otherwise <project> on its own is a single checkout.
+    _ghsession_find "$project/$base"; rc=$?
+    if [ "$rc" -eq 0 ]; then
+        layout=worktree
+    elif [ "$rc" -eq 1 ]; then
+        _ghsession_find "$project"; rc=$?
+        [ "$rc" -eq 0 ] && layout=single
+    fi
+    if [ -z "$layout" ]; then
+        if [ "$rc" -eq 2 ]; then
+            echo "ghsession: more than one checkout matches '$project'; set project to a longer path to pick one:" >&2
+            printf '  %s\n' "${_GHS_MATCHES[@]}" >&2
+        else
+            echo "ghsession: no checkout registered with repos ends in '$project/$base' (worktrees) or '$project' (single repo)" >&2
+        fi
+        return 1
+    fi
+    echo "📂 Changing directory to: $_GHS_PATH ($layout layout)"
+    cd "$_GHS_PATH" || return 1
+    git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo "ghsession: $PWD is not a git repo" >&2; return 1; }
     [[ -z $(git status --porcelain) ]] || { echo "ghsession: $PWD has uncommitted changes, commit or stash first" >&2; return 1; }
+    if [ "$layout" = worktree ]; then
+        [[ $(git branch --show-current 2>/dev/null) == "$base" ]] || { echo "ghsession: $PWD is not on branch '$base'" >&2; return 1; }
+    fi
 
     url=$(git remote get-url origin) || return 1
     repo=$(sed -E 's#/?$##; s#\.git$##; s#.*github\.com[:/]##' <<< "$url")
     [[ $repo =~ ^[^/]+/[^/]+$ ]] || { echo "ghsession: origin is not a GitHub repo: $url" >&2; return 1; }
 
-    # 2. worktree add would quietly check out an existing branch, so refuse one
-    #    that exists here or on origin before touching anything.
+    # 2. Refuse a branch that already exists here or on origin before touching
+    #    anything; worktree add would quietly check it out instead.
     git show-ref --verify --quiet "refs/heads/$tip" && { echo "ghsession: branch '$tip' already exists locally" >&2; return 1; }
     git ls-remote --exit-code --heads origin "refs/heads/$tip" >/dev/null
     case $? in
@@ -133,13 +186,23 @@ ghsession() {
         *) echo "ghsession: could not check origin for branch '$tip'" >&2; return 1 ;;
     esac
 
-    # 3. Update the base, then branch the new worktree off it.
-    git pull --ff-only origin "$base" || return 1
-    worktree add "$tip" --nested || return 1
+    # 3. Update the base and create the new branch from it.
+    if [ "$layout" = worktree ]; then
+        git pull --ff-only origin "$base" || return 1
+        worktree add "$tip" --nested || return 1
+        _ghsession_find "$project/$tip" || {
+            echo "ghsession: the new worktree isn't in worktrees.json, which worktree add updates with $BASH_FUNCTIONS_DIR/jq" >&2
+            return 1
+        }
+        echo "📂 Changing directory to: $_GHS_PATH"
+        cd "$_GHS_PATH" || return 1
+    else
+        git switch "$base" || return 1
+        git pull --ff-only origin "$base" || return 1
+        git switch -c "$tip" || return 1
+    fi
 
-    # 4. Switch to the new worktree and publish the branch.
-    repos "$project/$tip" || { echo "ghsession: could not change to '$project/$tip' with repos" >&2; return 1; }
-    [[ ${PWD,,} == *"/${project,,}/${tip,,}" ]] || { echo "ghsession: repos changed to $PWD, expected */$project/$tip" >&2; return 1; }
+    # 4. Publish the branch.
     git push -u origin "$tip" || return 1
 
     # 5. Queue the session link, one per line. The lock keeps ghqueue from
@@ -158,10 +221,11 @@ ghsession() {
 # Issues and the task cache
 # ---------------------------------------------------------------------------
 
-# Usage: _ghissue_plan <owner/repo> <issue-json>
+# Usage: _ghissue_plan <owner/repo> <issue-json> [branch-number]
 #   Works out the branch and Copilot prompt for an issue from the GitHub REST
 #   issue JSON. Sets _GHI_NUMBER, _GHI_TITLE, _GHI_URL, _GHI_TYPE,
 #   _GHI_BRANCH and _GHI_PROMPT. The first matching label picks the type.
+#   branch-number false leaves the issue number out of the branch name.
 _ghissue_plan() {
     local repo=$1 json=$2 labels body prefix lead slug max=${GHWATCH_BODY_MAX:-1500}
     _GHI_NUMBER=$(_gh_jq -r '.number' <<< "$json") || return 1
@@ -185,7 +249,13 @@ _ghissue_plan() {
     esac
 
     slug=$(printf '%s' "$_GHI_TITLE" | LC_ALL=C tr 'A-Z' 'a-z' | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g; s/^-+//' | cut -c1-40 | sed -E 's/-+$//')
-    _GHI_BRANCH="$prefix/$_GHI_NUMBER${slug:+-$slug}"
+    # Without the number, a title with no usable characters would leave an
+    # empty name, so the number is kept in that case.
+    if [[ ${3:-true} == false && -n $slug ]]; then
+        _GHI_BRANCH="$prefix/$slug"
+    else
+        _GHI_BRANCH="$prefix/$_GHI_NUMBER${slug:+-$slug}"
+    fi
 
     # The link carries the prompt, so long bodies are cut; the issue URL is
     # always included for the full text.
@@ -196,14 +266,18 @@ _ghissue_plan() {
 }
 
 # Usage: _ghwatch_repo_cfg <owner/repo>
-#   Sets _GHW_PROJECT, _GHW_BASE and _GHW_MODE from the repo's ghwatch.json
-#   entry. Missing fields default to the repo's name, main and interactive.
+#   Sets _GHW_PROJECT, _GHW_BASE, _GHW_MODE and _GHW_NUMBER from the repo's
+#   ghwatch.json entry. Missing fields default to the repo's name, main,
+#   interactive and true.
 _ghwatch_repo_cfg() {
     local repo=$1 cfg="$BASH_FUNCTIONS_DIR/ghwatch.json" entry=""
     [ -f "$cfg" ] && entry=$(_gh_jq -c --arg r "${repo,,}" 'first(.[] | select((.repo | ascii_downcase) == $r)) // empty' "$cfg")
     [ -n "$entry" ] || entry='{}'
-    IFS=$'\t' read -r _GHW_PROJECT _GHW_BASE _GHW_MODE < <(
-        _gh_jq -r --arg d "${repo#*/}" '[.project // $d, .base // "main", .mode // "interactive"] | @tsv' <<< "$entry")
+    # branch_number is tested against false explicitly: jq's // would also
+    # replace a false value with the default.
+    IFS=$'\t' read -r _GHW_PROJECT _GHW_BASE _GHW_MODE _GHW_NUMBER < <(
+        _gh_jq -r --arg d "${repo#*/}" '[.project // $d, .base // "main", .mode // "interactive",
+            (if .branch_number == false then "false" else "true" end)] | @tsv' <<< "$entry")
     [ -n "$_GHW_PROJECT" ]
 }
 
@@ -234,13 +308,13 @@ _ghtasks_put() {
 
 # Usage: ghissue <owner/repo> <number>
 #   Builds the branch and session for one issue, the same way ghwatch would,
-#   and records it in the task cache. Ends in the new worktree.
+#   and records it in the task cache. Ends in the new branch's folder.
 ghissue() {
     [[ $# -eq 2 && $2 =~ ^[0-9]+$ ]] || { echo "usage: ghissue <owner/repo> <number>" >&2; return 1; }
     local repo=$1 json rc status
     json=$(gh api "repos/$repo/issues/$2") || return 1
-    _ghissue_plan "$repo" "$json" || return 1
     _ghwatch_repo_cfg "$repo" || return 1
+    _ghissue_plan "$repo" "$json" "$_GHW_NUMBER" || return 1
     echo "🆕 $repo#$_GHI_NUMBER [$_GHI_TYPE] $_GHI_TITLE -> $_GHI_BRANCH"
     ghsession "$_GHW_PROJECT" "$_GHW_BASE" "$_GHI_BRANCH" "$_GHI_PROMPT" "$_GHW_MODE"
     rc=$?
@@ -305,14 +379,14 @@ _ghwatch_poll() {
             # not something that just came in. Record it without building.
             if [ "$seeded" != true ]; then
                 [ -n "$status" ] && continue
-                _ghissue_plan "$repo" "$issue" || continue
+                _ghissue_plan "$repo" "$issue" "$_GHW_NUMBER" || continue
                 seen=$((seen + 1))
                 if [ "$dry" = 1 ]; then echo "👀 would record $key as already seen"; else _ghtasks_put "$repo" seen; fi
                 continue
             fi
 
             [[ -z $status || ( $status == failed && $retry == 1 ) ]] || continue
-            _ghissue_plan "$repo" "$issue" || continue
+            _ghissue_plan "$repo" "$issue" "$_GHW_NUMBER" || continue
             if [ "$dry" = 1 ]; then
                 echo "🆕 would build $key [$_GHI_TYPE] $_GHI_TITLE -> $_GHI_BRANCH"
                 continue
@@ -386,6 +460,8 @@ The issue's label sets the branch prefix:
   documentation, docs              -> docs/...
   chore, refactor, maintenance     -> chore/...
   anything else                    -> task/...
+Set "branch_number": false on a repo in ghwatch.json to leave the issue
+number out of its branch names: fix/<title>.
 EOF
                 return 0 ;;
             *) echo "ghwatch: unknown option: $1 (see ghwatch --help)" >&2; return 1 ;;
