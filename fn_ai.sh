@@ -648,7 +648,11 @@ _ghqueue_show() {
         for ((i = 0; i < ${#lines[@]} && i < 4; i++)); do
             printf '%-9s%s\n' "$([ "$i" -eq 0 ] && echo "Prompt:")" "${lines[i]:0:100}"
         done
-        (( ${#lines[@]} > 4 )) && printf '%-9s(%d more lines)\n' "" "$(( ${#lines[@]} - 4 ))"
+        if (( ${#lines[@]} == 5 )); then
+            printf '%-9s(1 more line)\n' ""
+        elif (( ${#lines[@]} > 5 )); then
+            printf '%-9s(%d more lines)\n' "" "$(( ${#lines[@]} - 4 ))"
+        fi
     fi
     printf '%-9s%s\n' "Link:" "${_GHQ_LINK:0:100}$( (( ${#_GHQ_LINK} > 100 )) && printf '…')"
 }
