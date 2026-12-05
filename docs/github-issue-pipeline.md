@@ -138,5 +138,6 @@ All of these live in `$BASH_FUNCTIONS_DIR` and are gitignored.
 - **Without the issue number, matching titles collide.** With `"branch_number": false`, two issues titled the same get the same branch name, and the second fails with "already exists".
 - **A returning issue is treated as new.** If an issue is closed or unassigned and later comes back, it's built again. That attempt fails if its old branch still exists.
 - **Adding a repo to `ghwatch.json` later** records its current issues as seen, the same as a first run.
+- **Editing the cache by hand.** If `ghwatch_cache.json` stops being valid JSON, for example because a comma was left before a closing `}`, every command stops and names the broken line. Fix that line, or delete the file to start over. Starting over records the issues already assigned to you as seen.
 - **`ghissue` runs in your shell.** It leaves you in the new branch's folder. `ghwatch` runs each build separately, so your terminal stays where it was.
 - **Issue text becomes Copilot's instructions.** Anyone whose issue gets assigned to you is writing part of that session's prompt. Use `interactive` or `plan` rather than `autopilot` for repos where other people file issues.

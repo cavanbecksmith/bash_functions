@@ -305,12 +305,29 @@ _ghtasks_put() {
                        url: $url, status: $status, error: $error, updated: $at}'
 }
 
+# Usage: _ghtasks_check
+#   Fails, saying where, when the task cache exists but isn't a JSON object.
+#   Without this every read of it prints a jq parse error, ghwatch treats each
+#   repo as never checked, and no write can save anything.
+_ghtasks_check() {
+    local cache="$BASH_FUNCTIONS_DIR/ghwatch_cache.json" err
+    [ -s "$cache" ] || return 0
+    err=$(_gh_jq -e 'type == "object"' "$cache" 2>&1 >/dev/null) && return 0
+    err=${err//$'\r'/}
+    echo "❌ The task cache isn't valid: $cache" >&2
+    echo "   ${err:-It holds JSON, but not an object.}" >&2
+    echo "   Fix it by hand (a comma left before a closing } is the usual cause), or delete it to start over." >&2
+    echo "   Starting over records the issues already assigned to you as seen." >&2
+    return 1
+}
+
 # Usage: ghissue <owner/repo> <number>
 #   Builds the branch and session for one issue, the same way ghwatch would,
 #   and records it in the task cache. Ends in the new branch's folder.
 ghissue() {
     [[ $# -eq 2 && $2 =~ ^[0-9]+$ ]] || { echo "usage: ghissue <owner/repo> <number>" >&2; return 1; }
     local repo=$1 json rc status
+    _ghtasks_check || return 1
     json=$(gh api "repos/$repo/issues/$2") || return 1
     _ghwatch_repo_cfg "$repo" || return 1
     _ghissue_plan "$repo" "$json" "$_GHW_NUMBER" || return 1
@@ -342,6 +359,7 @@ _ghwatch_poll() {
 
     [ -f "$cfg" ] || { echo "ghwatch: $cfg not found. Copy ghwatch.example.json there and list your repos." >&2; return 1; }
     _gh_jq -e 'type == "array"' "$cfg" >/dev/null 2>&1 || { echo "ghwatch: $cfg must be a JSON array of {\"repo\": \"owner/name\", ...}" >&2; return 1; }
+    _ghtasks_check || return 1
     command -v gh >/dev/null 2>&1 || { echo "ghwatch: gh is not installed" >&2; return 1; }
     _gh_lock ghwatch || { echo "ghwatch: another ghwatch is already checking" >&2; return 1; }
     _GHW_ERR=$(mktemp) || return 1
@@ -483,6 +501,7 @@ EOF
 #   built = local branch made and queued, opened = pushed and opened with ghqueue
 ghtasks() {
     local cache="$BASH_FUNCTIONS_DIR/ghwatch_cache.json" status key type branch title err icon n=0
+    _ghtasks_check || return 1
     while IFS=$'\t' read -r status key type branch title err; do
         case $status in
             built)  icon="✅" ;;
@@ -518,6 +537,8 @@ ghtasks() {
 #   [d]rop it from the queue (the local branch stays), or [q]uit.
 ghqueue() {
     local queue=${GHSESSION_QUEUE:-$BASH_FUNCTIONS_DIR/ghsession_queue.txt}
+    # The issue details shown here come from the task cache.
+    _ghtasks_check || return 1
     case ${1:-list} in
         list|ls) _ghqueue_list "$queue" ;;
         next)    _ghqueue_review "$queue" 1 ;;
