@@ -285,7 +285,7 @@ _ghwatch_repo_cfg() {
 #   so callers can end with --args.
 _ghtasks_update() {
     local cache="$BASH_FUNCTIONS_DIR/ghwatch_cache.json" tmp
-    [ -s "$cache" ] || printf '{"repos":{},"tasks":{}}\n' > "$cache"
+    [ -s "$cache" ] || printf '{"tasks":{}}\n' > "$cache"
     tmp=$(mktemp) || return 1
     if _gh_jq "$@" < "$cache" > "$tmp"; then
         mv "$tmp" "$cache"
@@ -317,7 +317,7 @@ _ghtasks_check() {
     echo "❌ The task cache isn't valid: $cache" >&2
     echo "   ${err:-It holds JSON, but not an object.}" >&2
     echo "   Fix it by hand (a comma left before a closing } is the usual cause), or delete it to start over." >&2
-    echo "   Starting over records the issues already assigned to you as seen." >&2
+    echo "   Starting over treats every issue assigned to you as new, so ones already built fail with \"already exists\"." >&2
     return 1
 }
 
@@ -353,8 +353,8 @@ ghissue() {
 _ghwatch_poll() {
     local retry=$1 dry=$2
     local cfg="$BASH_FUNCTIONS_DIR/ghwatch.json" cache="$BASH_FUNCTIONS_DIR/ghwatch_cache.json"
-    local login repo issues src seeded num issue key status rc err
-    local built=0 failed=0 seen=0 unreachable=0 keys=()
+    local login repo issues src num issue key status rc err
+    local built=0 failed=0 unreachable=0 keys=()
     local -A st
 
     [ -f "$cfg" ] || { echo "ghwatch: $cfg not found. Copy ghwatch.example.json there and list your repos." >&2; return 1; }
@@ -384,7 +384,6 @@ _ghwatch_poll() {
         st=()
         while IFS=$'\t' read -r key status; do st[$key]=$status; done < <(
             _gh_jq -r --arg repo "$repo" '(.tasks // {})[] | select(.repo == $repo) | ["\(.repo)#\(.number)", .status] | @tsv' < "$src")
-        seeded=$(_gh_jq -r --arg repo "$repo" '(.repos // {}) | has($repo)' < "$src")
 
         keys=()
         while IFS=$'\t' read -r -u 8 num issue; do
@@ -392,17 +391,10 @@ _ghwatch_poll() {
             keys+=("$key")
             status=${st[$key]:-}
 
-            # First check of this repo: what's already assigned is a backlog,
-            # not something that just came in. Record it without building.
-            if [ "$seeded" != true ]; then
-                [ -n "$status" ] && continue
-                _ghissue_plan "$repo" "$issue" "$_GHW_NUMBER" || continue
-                seen=$((seen + 1))
-                if [ "$dry" = 1 ]; then echo "👀 would record $key as already seen"; else _ghtasks_put "$repo" seen; fi
-                continue
-            fi
-
-            [[ -z $status || ( $status == failed && $retry == 1 ) ]] || continue
+            # Every assigned issue gets built once. "seen" comes from older
+            # versions, which only noted the issues already assigned when a
+            # repo was first checked.
+            [[ -z $status || $status == seen || ( $status == failed && $retry == 1 ) ]] || continue
             _ghissue_plan "$repo" "$issue" "$_GHW_NUMBER" || continue
             if [ "$dry" = 1 ]; then
                 echo "🆕 would build $key [$_GHI_TYPE] $_GHI_TITLE -> $_GHI_BRANCH"
@@ -430,16 +422,14 @@ _ghwatch_poll() {
         done 8< <(_gh_jq -r '.[] | select(.pull_request | not) | "\(.number)\t\(tojson)"' <<< "$issues")
 
         [ "$dry" = 1 ] && continue
-        [ "$seeded" = true ] || _ghtasks_update --arg repo "$repo" --arg at "$(date -u +%FT%TZ)" '.repos[$repo] = {since: $at}'
         # Only open issues assigned to you are active; drop the rest.
         _ghtasks_update --arg repo "$repo" \
             '.tasks = ((.tasks // {}) | with_entries(select(.value.repo != $repo or (.key as $k | any($ARGS.positional[]; . == $k)))))' \
             --args "${keys[@]}"
     done 7< <(_gh_jq -r '.[].repo // empty' "$cfg")
 
-    echo "✅ ghwatch: $built built, $failed failed, $seen existing recorded as seen"
+    echo "✅ ghwatch: $built built, $failed failed"
     [ "$unreachable" -gt 0 ] && echo "⚠️  $unreachable repo(s) could not be checked" >&2
-    [ "$seen" -gt 0 ] && echo "   Build one of those by hand with: ghissue <owner/repo> <number>"
     [ "$failed" -eq 0 ] && [ "$unreachable" -eq 0 ]
 }
 
@@ -467,9 +457,8 @@ pushing each branch and opening its session.
   -n, --dry-run    Show what would happen without building or caching
   -h, --help       Show this help
 
-The first check of a repo records the issues already assigned to you as seen
-and builds nothing. After that, only newly assigned issues get branches. Build
-an older one by hand with: ghissue <owner/repo> <number>
+Every open issue assigned to you gets a branch once, including issues assigned
+before you started watching the repo. Run --dry-run first to see which.
 
 The issue's label sets the branch prefix:
   bug, defect, regression          -> fix/<number>-<title>

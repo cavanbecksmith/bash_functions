@@ -16,7 +16,7 @@ flowchart LR
 ## How it works
 
 1. **Watch.** `ghwatch` checks each repo in `ghwatch.json` for open issues assigned to you. Pull requests are skipped.
-2. **Check for new issues.** Each issue is looked up in the task cache (`ghwatch_cache.json`). Issues already in the cache are skipped.
+2. **Check for new issues.** Each issue is looked up in the task cache (`ghwatch_cache.json`). Any issue that hasn't been built yet is new, including ones assigned before you started watching the repo. Issues already built, opened or failed are skipped.
 3. **Plan.** The issue's label picks the branch name (see the table below). The issue's title, link and body become the Copilot prompt. Bodies longer than 1500 characters are cut, and the link stays in the prompt so the full text is always reachable.
 4. **Build.** `ghsession` finds the repo's checkout and creates the branch in one of two ways, depending on how the repo is laid out (see [Checkout layouts](#checkout-layouts)):
    - **Worktree:** `git pull` → `worktree add <branch> --nested` → move into the new worktree
@@ -46,7 +46,7 @@ The first matching row wins, so an issue labelled both `bug` and `enhancement` b
 | `ghwatch [--watch [seconds]] [--retry] [--dry-run]` | Checks for new assigned issues and builds a local branch for each one |
 | `ghissue <owner/repo> <number>` | Builds one issue by hand, then leaves you in the new branch's folder |
 | `ghsession <project> <base> <branch> [prompt] [mode]` | Builds a local branch and queues its session, without needing an issue |
-| `ghtasks` | Lists the cached issues with their branch and status: built (local, queued), opened (pushed and opened), failed (with the error) or seen |
+| `ghtasks` | Lists the cached issues with their branch and status: built (local, queued), opened (pushed and opened) or failed (with the error) |
 | `ghqueue [list\|next\|all]` | Lists the queue, reviews the oldest session, or reviews them all in order |
 
 ## Setup
@@ -64,7 +64,7 @@ The first matching row wins, so an issue labelled both `bug` and `enhancement` b
 
 3. Run `ghwatch --dry-run` to see what it would do, then run `ghwatch` once.
 
-The first check of a repo records the issues already assigned to you as **seen** and builds nothing for them. Only issues assigned after that get branches. To build one of the earlier issues, run `ghissue <owner/repo> <number>`.
+Every open issue assigned to you gets a branch, including issues that were assigned before you added the repo. If a repo has a lot of them, the dry run shows each branch it would make.
 
 ## Checkout layouts
 
@@ -137,7 +137,7 @@ All of these live in `$BASH_FUNCTIONS_DIR` and are gitignored.
 - **Dropping a session keeps its branch.** `d` only removes it from the queue. Delete the branch the same way as above if you don't want it.
 - **Without the issue number, matching titles collide.** With `"branch_number": false`, two issues titled the same get the same branch name, and the second fails with "already exists".
 - **A returning issue is treated as new.** If an issue is closed or unassigned and later comes back, it's built again. That attempt fails if its old branch still exists.
-- **Adding a repo to `ghwatch.json` later** records its current issues as seen, the same as a first run.
-- **Editing the cache by hand.** If `ghwatch_cache.json` stops being valid JSON, for example because a comma was left before a closing `}`, every command stops and names the broken line. Fix that line, or delete the file to start over. Starting over records the issues already assigned to you as seen.
+- **Adding a repo to `ghwatch.json` later** builds a branch for every issue already assigned to you there.
+- **Editing the cache by hand.** If `ghwatch_cache.json` stops being valid JSON, for example because a comma was left before a closing `}`, every command stops and names the broken line. Fix that line, or delete the file to start over. Starting over treats every issue assigned to you as new, so the ones already built fail with "already exists".
 - **`ghissue` runs in your shell.** It leaves you in the new branch's folder. `ghwatch` runs each build separately, so your terminal stays where it was.
 - **Issue text becomes Copilot's instructions.** Anyone whose issue gets assigned to you is writing part of that session's prompt. Use `interactive` or `plan` rather than `autopilot` for repos where other people file issues.
