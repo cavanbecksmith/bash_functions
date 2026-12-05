@@ -35,7 +35,7 @@ flowchart LR
 | `chore`, `refactor`, `maintenance` | `chore/<number>-<title>` |
 | anything else | `task/<number>-<title>` |
 
-Set `"branch_number": false` on a repo in `ghwatch.json` to leave the number out: `fix/<title>`. If the title has no letters or digits to use, the number is kept so the branch still has a name.
+Set `"branch_number": false` on a repo in `ghwatch.json` to leave the number out: `fix/<title>`. The second entry in `ghwatch.example.json` shows this. If the title has no letters or digits to use, the number is kept so the branch still has a name.
 
 The first matching row wins, so an issue labelled both `bug` and `enhancement` becomes `fix/`.
 
