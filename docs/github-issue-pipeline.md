@@ -24,7 +24,7 @@ You need this repo loaded in your shell (through `bash.sh`), and a computer with
 
    ```bash
    gclone https://github.com/you/widget              # new clone in ~/repos/widget
-   gclone https://github.com/you/widget widget/main  # new clone, worktree style: ~/repos/widget/main
+   worktree clone https://github.com/you/widget      # new clone, worktree style: ~/repos/widget/main
    cd ~/code/widget && repoadd                       # a clone you already have
    ```
 

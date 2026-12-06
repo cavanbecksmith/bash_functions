@@ -71,7 +71,7 @@ Every open issue assigned to you gets a branch, including issues that were assig
 
 | Layout | Registered folder | Where new branches go | Set up with |
 |---|---|---|---|
-| Worktree | ends in `<project>/<base>`, e.g. `~/repos/widget/main` | a new worktree beside it, e.g. `~/repos/widget/fix/login-crash` | `gclone <url> widget/main` |
+| Worktree | ends in `<project>/<base>`, e.g. `~/repos/widget/main` | a new worktree beside it, e.g. `~/repos/widget/fix/login-crash` | `worktree clone <url>`, which names the folder after the default branch |
 | Single | ends in `<project>`, e.g. `~/repos/widget` | the same folder, switched with `git switch -c` | `gclone <url>`, or `repoadd` on an existing clone |
 
 The worktree layout is checked first. Folders are matched on whole names at the end of the path, so `widget` doesn't match `old-widget`. If more than one registered folder matches, for example `~/widget` and `~/repos/widget`, the build stops and lists them. Set `project` to a longer ending such as `repos/widget` to pick one.
