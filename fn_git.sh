@@ -1727,6 +1727,45 @@ lazygit() {
 }
 
 alias lg='lazygit'
+
+# Usage: _worktree_clone <git-url> [name]
+#   Clones into ~/repos/<name>/<default branch>, the layout that
+#   "worktree add <branch> --nested" builds on, registers it with repos (via
+#   gclone) and changes into it. <name> defaults to the repo's name.
+_worktree_clone() {
+    local url="$1" name="${2%/}" heads line branch=""
+
+    if [ -z "$url" ]; then
+        echo "❌ Usage: worktree clone <git-url> [name]"
+        return 1
+    fi
+    [ -n "$name" ] || name=$(basename "$url" .git)
+
+    # The remote's HEAD names its default branch, as "ref: refs/heads/main<TAB>HEAD".
+    if ! heads=$(git ls-remote --symref "$url" HEAD); then
+        echo "❌ Could not reach $url"
+        return 1
+    fi
+    while IFS= read -r line; do
+        if [[ "$line" == "ref: refs/heads/"*$'\t'"HEAD" ]]; then
+            branch="${line#ref: refs/heads/}"
+            branch="${branch%$'\t'HEAD}"
+            break
+        fi
+    done <<< "$heads"
+
+    # An empty repo has no default branch yet; use the one git would create.
+    if [ -z "$branch" ]; then
+        branch=$(git config --get init.defaultBranch)
+        branch="${branch:-main}"
+        echo "ℹ️  $url has no default branch yet, so the folder is named $branch"
+    fi
+
+    gclone "$url" "$name/$branch" || return 1
+    echo "📂 Changing directory to: $HOME/repos/$name/$branch"
+    cd "$HOME/repos/$name/$branch" || return 1
+}
+
 alias wt='worktree'
 alias wtc='worktree change'
 alias wta='worktree add'
@@ -1750,6 +1789,7 @@ worktree() {
 
     if [ -z "$action" ]; then
         echo "Usage: worktree <add|remove|change|pull|list> <branchname> [--nested|-n]"
+        echo "       worktree clone <git-url> [name]"
         echo ""
         echo "Actions:"
         echo "  add      - Create a new worktree for a branch"
@@ -1757,6 +1797,7 @@ worktree() {
         echo "  change|c - Change directory to a worktree (interactive if no branch specified)"
         echo "  pull     - Pull changes for the current worktree's branch"
         echo "  list     - List all worktrees"
+        echo "  clone    - Clone a repo into ~/repos/<name>/<default branch>, ready for --nested worktrees"
         echo ""
         echo "Flags:"
         echo "  --nested, -n  - Use nested directory structure (e.g., feat/branch instead of feat-branch)"
@@ -1775,7 +1816,14 @@ worktree() {
         echo "  worktree change feat/new-feature        # Switch to worktree"
         echo "  worktree change                         # Interactive selection"
         echo "  wtc                                     # Quick interactive selection"
+        echo "  worktree clone https://github.com/user/repo.git  # Clone into ~/repos/repo/main"
         return 1
+    fi
+
+    # clone works from outside any repo, so it comes before the checks below.
+    if [ "$action" = "clone" ]; then
+        _worktree_clone "$2" "$3"
+        return
     fi
 
     # Check if we're in a git repository
@@ -1990,6 +2038,7 @@ worktree() {
         *)
             echo "❓ Unknown action: $action"
             echo "Usage: worktree <add|remove|change|pull|list> <branchname> [--nested|-n]"
+            echo "       worktree clone <git-url> [name]"
             return 1
             ;;
     esac
