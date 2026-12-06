@@ -91,6 +91,8 @@ Run `bunk -h` at any time for the live, auto-generated list. The tables below mi
 | `fn_notes.sh` | `notes`, `ask` |
 | `fn_scraper.sh` | `scrape_youtube_links` |
 
+To set up the GitHub issue commands (`ghwatch`, `ghqueue` and the rest), see the [guide](docs/github-issue-pipeline.md).
+
 ### Web Utilities
 
 | File | Commands |

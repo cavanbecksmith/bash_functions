@@ -13,17 +13,17 @@ rai() {
 #   ghsession  Creates a local branch off a freshly pulled base (in a new
 #              worktree, or in a single checkout with git switch) and adds
 #              its Copilot app session to the queue.
-#   ghqueue    Goes through the queue like a to-do list: shows each session's
-#              details and asks before pushing its branch and opening it.
+#   ghqueue    A picker over the queue: choose a session to see its details,
+#              then push its branch and open it, drop it, or go back.
 #   ghtasks    Lists the task cache.
 #
 # Files in $BASH_FUNCTIONS_DIR, all gitignored:
 #   ghwatch.json         repos to watch (start from ghwatch.example.json)
 #   ghwatch_cache.json   open issues assigned to you and what was done with each
-#   ghsession_queue.txt  sessions waiting for review, one per line
+#   ghsession_queue.json sessions waiting for review, oldest first
 #
 # Needs gh (signed in), jq, and repos/worktree from fn_git.sh.
-# Full guide: docs/github-issue-pipeline.md
+# Guide: docs/github-issue-pipeline.md (details: docs/github-issue-pipeline-reference.md)
 # ===========================================================================
 
 # Usage: urlencode <string>
@@ -46,6 +46,38 @@ _gh_jq() {
     [ -n "$_REPOS_JQ" ] || _REPOS_JQ=$(_repos_jq) || { echo "❌ jq is not available." >&2; return 1; }
     "$_REPOS_JQ" "$@" | tr -d '\r'
     return "${PIPESTATUS[0]}"
+}
+
+# Usage: _gh_json_update <file> <empty-value> <jq args...>
+#   Applies a jq filter to <file> in place, starting from <empty-value> when
+#   the file is missing or empty. The file is read on stdin so callers can end
+#   with --args, and it's only replaced once jq has succeeded.
+_gh_json_update() {
+    local file=$1 empty=$2 tmp
+    shift 2
+    [ -s "$file" ] || printf '%s\n' "$empty" > "$file"
+    tmp=$(mktemp) || return 1
+    if _gh_jq "$@" < "$file" > "$tmp"; then
+        mv "$tmp" "$file"
+    else
+        rm -f "$tmp"
+        return 1
+    fi
+}
+
+# Usage: _gh_json_check <file> <jq test> <what it should hold> <name> <what starting over does>
+#   Fails, saying where, when <file> exists but isn't JSON that passes <jq
+#   test>, which is usually a hand edit gone wrong.
+_gh_json_check() {
+    local file=$1 err
+    [ -s "$file" ] || return 0
+    err=$(_gh_jq -e "$2" "$file" 2>&1 >/dev/null) && return 0
+    err=${err//$'\r'/}
+    echo "❌ The $4 isn't valid: $file" >&2
+    echo "   ${err:-It holds JSON, but not $3.}" >&2
+    echo "   Fix it by hand (a comma left before a closing } or ] is the usual cause), or delete it to start over." >&2
+    echo "   $5" >&2
+    return 1
 }
 
 # Usage: _gh_lock <name> [seconds-to-wait]
@@ -133,19 +165,21 @@ _ghsession_find() {
 #   3. worktree layout: pulls <base-branch>, runs worktree add <new-branch>
 #      --nested and changes into the new worktree
 #      single layout:   git switch <base-branch>, pull, git switch -c <new-branch>
-#   4. adds the session to the queue file; nothing is pushed until it's
-#      confirmed in ghqueue
+#   4. adds the session to the queue; nothing is pushed until it's confirmed
+#      in ghqueue
 #   mode: interactive (default), plan or autopilot
-#   Queue file: $GHSESSION_QUEUE, default $BASH_FUNCTIONS_DIR/ghsession_queue.txt
+#   Queue file: $GHSESSION_QUEUE, default $BASH_FUNCTIONS_DIR/ghsession_queue.json
 ghsession() {
     local usage="usage: ghsession <project> <base-branch> <new-branch> [prompt] [mode]"
     [[ $# -ge 3 ]] || { echo "$usage" >&2; return 1; }
     local project=${1%/} base=$2 tip=$3 prompt=${4:-} mode=${5:-interactive}
-    local queue=${GHSESSION_QUEUE:-$BASH_FUNCTIONS_DIR/ghsession_queue.txt}
-    local url repo link rc layout=""
+    local queue url repo link rc layout=""
+    queue=$(_ghqueue_path)
 
     case $mode in interactive|plan|autopilot) ;; *) echo "ghsession: mode must be interactive, plan or autopilot" >&2; return 1 ;; esac
     git check-ref-format --branch "$tip" >/dev/null 2>&1 || { echo "ghsession: invalid branch name: $tip" >&2; return 1; }
+    # A queue that can't be written to would strand the branch after it's built.
+    _ghqueue_check "$queue" || return 1
 
     # 1. Find the checkout: <project>/<base> means the worktree layout,
     #    otherwise <project> on its own is a single checkout.
@@ -203,17 +237,29 @@ ghsession() {
         git switch -c "$tip" || return 1
     fi
 
-    # 4. Queue the session for review: the link, the branch's folder (where
-    #    ghqueue pushes from) and the base, tab-separated. The lock keeps
-    #    ghqueue from rewriting the file while this appends.
+    # 4. Queue the session for review, with the branch's folder for ghqueue
+    #    to push from. The lock keeps ghqueue from rewriting the queue while
+    #    this adds to it. The prompt and link go through the environment:
+    #    they can be long and span lines.
     link="ghapp://session/new?repo=$(urlencode "$repo")&branch=$(urlencode "$tip")&mode=$mode"
     [[ -n $prompt ]] && link+="&prompt=$(urlencode "$prompt")"
-    _gh_lock ghqueue 10 || { echo "ghsession: queue is locked, link not queued: $link" >&2; return 1; }
-    printf '%s\t%s\t%s\n' "$link" "$PWD" "$base" >> "$queue"; rc=$?
+    _gh_lock ghqueue 10 || {
+        echo "ghsession: the queue is locked, so $tip was built but not queued. Push it and open this link yourself: $link" >&2
+        return 1
+    }
+    _ghqueue_migrate "$queue" &&
+        GHQ_PROMPT=$prompt GHQ_LINK=$link _gh_json_update "$queue" '[]' \
+            --arg repo "$repo" --arg branch "$tip" --arg base "$base" --arg folder "$PWD" \
+            --arg mode "$mode" --arg at "$(date -u +%FT%TZ)" \
+            '. + [{repo: $repo, branch: $branch, base: $base, folder: $folder, mode: $mode,
+                   prompt: env.GHQ_PROMPT, link: env.GHQ_LINK, queued: $at}]'
+    rc=$?
     _gh_unlock ghqueue
-    [ "$rc" -eq 0 ] || { echo "ghsession: could not write to $queue" >&2; return 1; }
-    echo "$link"
-    echo "🧾 Queued for review. Run ghqueue next to push $tip and open the session."
+    [ "$rc" -eq 0 ] || {
+        echo "ghsession: $tip was built, but it couldn't be added to $queue. Push it and open this link yourself: $link" >&2
+        return 1
+    }
+    echo "🧾 Queued for review. Run ghqueue to push $tip and open the session."
 }
 
 # ---------------------------------------------------------------------------
@@ -281,19 +327,8 @@ _ghwatch_repo_cfg() {
 }
 
 # Usage: _ghtasks_update <jq args...>
-#   Applies a jq filter to the task cache in place. The cache is read on stdin
-#   so callers can end with --args.
-_ghtasks_update() {
-    local cache="$BASH_FUNCTIONS_DIR/ghwatch_cache.json" tmp
-    [ -s "$cache" ] || printf '{"tasks":{}}\n' > "$cache"
-    tmp=$(mktemp) || return 1
-    if _gh_jq "$@" < "$cache" > "$tmp"; then
-        mv "$tmp" "$cache"
-    else
-        rm -f "$tmp"
-        return 1
-    fi
-}
+#   Applies a jq filter to the task cache in place.
+_ghtasks_update() { _gh_json_update "$BASH_FUNCTIONS_DIR/ghwatch_cache.json" '{"tasks":{}}' "$@"; }
 
 # Usage: _ghtasks_put <owner/repo> <status> [error]
 #   Records the issue last planned by _ghissue_plan.
@@ -306,19 +341,12 @@ _ghtasks_put() {
 }
 
 # Usage: _ghtasks_check
-#   Fails, saying where, when the task cache exists but isn't a JSON object.
-#   Without this every read of it prints a jq parse error, ghwatch treats each
-#   repo as never checked, and no write can save anything.
+#   Fails, saying where, when the task cache isn't valid. Without this every
+#   read of it prints a jq parse error, ghwatch treats every issue as new, and
+#   no write can save anything.
 _ghtasks_check() {
-    local cache="$BASH_FUNCTIONS_DIR/ghwatch_cache.json" err
-    [ -s "$cache" ] || return 0
-    err=$(_gh_jq -e 'type == "object"' "$cache" 2>&1 >/dev/null) && return 0
-    err=${err//$'\r'/}
-    echo "❌ The task cache isn't valid: $cache" >&2
-    echo "   ${err:-It holds JSON, but not an object.}" >&2
-    echo "   Fix it by hand (a comma left before a closing } is the usual cause), or delete it to start over." >&2
-    echo "   Starting over treats every issue assigned to you as new, so ones already built fail with \"already exists\"." >&2
-    return 1
+    _gh_json_check "$BASH_FUNCTIONS_DIR/ghwatch_cache.json" 'type == "object"' "an object" "task cache" \
+        "Starting over treats every issue assigned to you as new, so ones already built fail with \"already exists\"."
 }
 
 # Usage: ghissue <owner/repo> <number>
@@ -360,6 +388,7 @@ _ghwatch_poll() {
     [ -f "$cfg" ] || { echo "ghwatch: $cfg not found. Copy ghwatch.example.json there and list your repos." >&2; return 1; }
     _gh_jq -e 'type == "array"' "$cfg" >/dev/null 2>&1 || { echo "ghwatch: $cfg must be a JSON array of {\"repo\": \"owner/name\", ...}" >&2; return 1; }
     _ghtasks_check || return 1
+    _ghqueue_check "$(_ghqueue_path)" || return 1
     command -v gh >/dev/null 2>&1 || { echo "ghwatch: gh is not installed" >&2; return 1; }
     _gh_lock ghwatch || { echo "ghwatch: another ghwatch is already checking" >&2; return 1; }
     _GHW_ERR=$(mktemp) || return 1
@@ -511,29 +540,50 @@ ghtasks() {
 # Session queue
 #
 # A to-do list of sessions whose branches exist locally but haven't been
-# pushed. One line per session, oldest first:
-#   <ghapp:// link> TAB <branch's folder> TAB <base branch>
-# Lines from older versions hold only the link; those versions pushed the
-# branch when they built it.
+# pushed, kept oldest first in ghsession_queue.json:
+#   [{"repo": "owner/name", "branch": "fix/12-...", "base": "main",
+#     "folder": "/c/Users/you/repos/widget/fix/12-...", "mode": "interactive",
+#     "prompt": "...", "link": "ghapp://session/new?...", "queued": "2026-...Z"}]
+# folder is where ghqueue pushes the branch from, and link is what it opens.
+# Sessions moved over from the first version's text queue have no folder:
+# that version pushed the branch when it built it.
 # ---------------------------------------------------------------------------
 
-# Usage: ghqueue [list|next|all]
-#   list (default)  show the queued sessions, oldest first
-#   next            review the oldest one
-#   all             review each one in turn, oldest first
-#   Reviewing shows the session's details, then asks before pushing its branch
-#   to origin and opening the session: [y]es, [n]o (keep it for later),
-#   [d]rop it from the queue (the local branch stays), or [q]uit.
+_ghqueue_path() { printf '%s' "${GHSESSION_QUEUE:-$BASH_FUNCTIONS_DIR/ghsession_queue.json}"; }
+
+# Usage: _ghqueue_check <queue>
+_ghqueue_check() {
+    _gh_json_check "$1" 'type == "array" and all(.[]; type == "object")' "a list of sessions" "session queue" \
+        "Starting over empties the queue. The branches stay on your machine."
+}
+
+# Usage: ghqueue [list]
+#   With no argument, opens a picker over the queued sessions, oldest first.
+#   Choosing one shows its details: the issue, the branch and its commit,
+#   whether origin has it, the folder, the mode and the prompt. Then:
+#     y          push the branch from its folder and open the session
+#     d          drop it from the queue (the local branch stays)
+#     Backspace  go back to the list (b works too)
+#     q          quit
+#   list  prints the queue instead.
 ghqueue() {
-    local queue=${GHSESSION_QUEUE:-$BASH_FUNCTIONS_DIR/ghsession_queue.txt}
+    local queue rc
+    queue=$(_ghqueue_path)
     # The issue details shown here come from the task cache.
     _ghtasks_check || return 1
-    case ${1:-list} in
+    _ghqueue_check "$queue" || return 1
+    case ${1:-pick} in
+        pick)
+            _ghqueue_pick "$queue"; rc=$?
+            # A no-op unless the picker was interrupted.
+            _repos_pick_cleanup
+            return "$rc" ;;
         list|ls) _ghqueue_list "$queue" ;;
-        next)    _ghqueue_review "$queue" 1 ;;
-        all)     _ghqueue_review "$queue" 0 ;;
+        next|all)
+            echo "ghqueue: '$1' was replaced by the picker; run ghqueue on its own" >&2
+            return 1 ;;
         *)
-            echo "usage: ghqueue [list|next|all]" >&2
+            echo "usage: ghqueue [list]" >&2
             return 1 ;;
     esac
 }
@@ -541,65 +591,218 @@ ghqueue() {
 # Reverses urlencode, which encodes every special byte as %XX.
 _gh_urldecode() { printf '%b' "${1//%/\\x}"; }
 
-# Usage: _ghqueue_read <queue-file>
-#   Loads the queue's entries, oldest first, into _GHQ_ENTRIES.
-_ghqueue_read() {
-    _GHQ_ENTRIES=()
-    [ -s "$1" ] || return 0
-    _gh_lock ghqueue 10 || { echo "ghqueue: the queue is locked by another process" >&2; return 1; }
-    mapfile -t _GHQ_ENTRIES < <(tr -d '\r' < "$1" | grep -v '^[[:space:]]*$')
-    _gh_unlock ghqueue
+# Usage: _ghqueue_migrate <queue>
+#   Earlier versions kept the queue as lines of text in ghsession_queue.txt:
+#   the link, then the folder and the base, separated by tabs (just the link
+#   in the first version). This moves those sessions in front of the JSON
+#   queue's, oldest first, then deletes the text file. Call it with the
+#   ghqueue lock held.
+_ghqueue_migrate() {
+    local queue=$1 old="$BASH_FUNCTIONS_DIR/ghsession_queue.txt" tmp n=0
+    local link folder base kv repo branch mode prompt
+    local -a parts=()
+    [ -f "$old" ] || return 0
+    tmp=$(mktemp) || return 1
+    while IFS=$'\t' read -r link folder base || [ -n "$link" ]; do
+        link=${link%$'\r'} folder=${folder%$'\r'} base=${base%$'\r'}
+        [[ $link == ghapp://* ]] || continue
+        repo="" branch="" mode="" prompt=""
+        IFS='&' read -ra parts <<< "${link#*\?}"
+        for kv in "${parts[@]}"; do
+            case ${kv%%=*} in
+                repo)   repo=$(_gh_urldecode "${kv#*=}") ;;
+                branch) branch=$(_gh_urldecode "${kv#*=}") ;;
+                mode)   mode=$(_gh_urldecode "${kv#*=}") ;;
+                prompt) prompt=$(_gh_urldecode "${kv#*=}") ;;
+            esac
+        done
+        GHQ_PROMPT=$prompt GHQ_LINK=$link _gh_jq -n -c --arg repo "$repo" --arg branch "$branch" \
+            --arg base "$base" --arg folder "$folder" --arg mode "${mode:-interactive}" \
+            '{repo: $repo, branch: $branch, base: $base, folder: $folder, mode: $mode,
+              prompt: env.GHQ_PROMPT, link: env.GHQ_LINK, queued: ""}' >> "$tmp" || { rm -f "$tmp"; return 1; }
+        n=$((n + 1))
+    done < "$old"
+    if [ "$n" -gt 0 ]; then
+        _gh_json_update "$queue" '[]' --slurpfile old "$tmp" '$old + .' || { rm -f "$tmp"; return 1; }
+        echo "🧾 Moved $n queued session(s) from ghsession_queue.txt to $(basename "$queue")" >&2
+    fi
+    rm -f "$tmp" "$old"
 }
 
-# Usage: _ghqueue_parse <queue-line>
-#   Sets _GHQ_LINK, _GHQ_FOLDER and _GHQ_BASE from the line, and _GHQ_REPO,
-#   _GHQ_BRANCH, _GHQ_MODE and _GHQ_PROMPT from the link's query string.
-_ghqueue_parse() {
-    local kv parts=()
-    IFS=$'\t' read -r _GHQ_LINK _GHQ_FOLDER _GHQ_BASE <<< "$1"
-    _GHQ_REPO="" _GHQ_BRANCH="" _GHQ_MODE="" _GHQ_PROMPT=""
-    IFS='&' read -ra parts <<< "${_GHQ_LINK#*\?}"
-    for kv in "${parts[@]}"; do
-        case ${kv%%=*} in
-            repo)   _GHQ_REPO=$(_gh_urldecode "${kv#*=}") ;;
-            branch) _GHQ_BRANCH=$(_gh_urldecode "${kv#*=}") ;;
-            mode)   _GHQ_MODE=$(_gh_urldecode "${kv#*=}") ;;
-            prompt) _GHQ_PROMPT=$(_gh_urldecode "${kv#*=}") ;;
-        esac
-    done
+# Usage: _ghqueue_load <queue>
+#   Reads the queue, oldest first, into the _GHQ_L_* arrays, with each
+#   session's issue looked up in the task cache. Sessions left in an earlier
+#   version's text queue are moved over first.
+_ghqueue_load() {
+    local queue=$1 cache="$BASH_FUNCTIONS_DIR/ghwatch_cache.json" rc
+    local repo branch base folder mode queued issue url
+    local -a tasks=(--argjson c '[{}]')
+    _GHQ_L_REPO=() _GHQ_L_BRANCH=() _GHQ_L_BASE=() _GHQ_L_FOLDER=()
+    _GHQ_L_MODE=() _GHQ_L_QUEUED=() _GHQ_L_ISSUE=() _GHQ_L_URL=()
+    if [ -f "$BASH_FUNCTIONS_DIR/ghsession_queue.txt" ]; then
+        _gh_lock ghqueue 10 || { echo "ghqueue: the queue is locked by another process" >&2; return 1; }
+        _ghqueue_migrate "$queue"; rc=$?
+        _gh_unlock ghqueue
+        [ "$rc" -eq 0 ] || return 1
+    fi
+    [ -s "$queue" ] || return 0
+    [ -s "$cache" ] && tasks=(--slurpfile c "$cache")
+    # One line per session, fields split by the unit separator (\x1f): unlike
+    # a tab, it doesn't merge empty fields when read splits the line.
+    while IFS=$'\x1f' read -r repo branch base folder mode queued issue url; do
+        _GHQ_L_REPO+=("$repo") _GHQ_L_BRANCH+=("$branch") _GHQ_L_BASE+=("$base")
+        _GHQ_L_FOLDER+=("$folder") _GHQ_L_MODE+=("$mode") _GHQ_L_QUEUED+=("$queued")
+        _GHQ_L_ISSUE+=("$issue") _GHQ_L_URL+=("$url")
+    done < <(_gh_jq -r "${tasks[@]}" '.[] | . as $e
+        | (first(($c[0].tasks // {})[] | select(.repo == $e.repo and .branch == $e.branch)) // {}) as $t
+        | [.repo, .branch, .base, .folder, .mode, .queued,
+           (if $t.number then "#\($t.number) \($t.title)" else "" end), $t.url]
+        | map(. // "" | tostring | gsub("[\r\n\u001f]"; " ")) | join("\u001f")' "$queue")
 }
 
-# Sets _GHQ_ISSUE ("#12 Title") and _GHQ_ISSUE_URL from the task cache entry
-# built as the parsed entry's branch, or leaves them empty.
-_ghqueue_issue() {
-    local cache="$BASH_FUNCTIONS_DIR/ghwatch_cache.json"
-    _GHQ_ISSUE="" _GHQ_ISSUE_URL=""
-    [ -f "$cache" ] || return 0
-    IFS=$'\t' read -r _GHQ_ISSUE _GHQ_ISSUE_URL < <(_gh_jq -r --arg r "$_GHQ_REPO" --arg b "$_GHQ_BRANCH" \
-        'first((.tasks // {})[] | select(.repo == $r and .branch == $b)) | ["#\(.number) \(.title)", .url] | @tsv' "$cache")
-    return 0
+# Usage: _ghqueue_select <index> <queue>
+#   Sets the _GHQ_* details of loaded session <index>, reading its prompt and
+#   link from the queue. Fails if the session has left the queue since.
+_ghqueue_select() {
+    local i=$1
+    _GHQ_REPO=${_GHQ_L_REPO[i]} _GHQ_BRANCH=${_GHQ_L_BRANCH[i]} _GHQ_BASE=${_GHQ_L_BASE[i]}
+    _GHQ_FOLDER=${_GHQ_L_FOLDER[i]} _GHQ_MODE=${_GHQ_L_MODE[i]} _GHQ_QUEUED=${_GHQ_L_QUEUED[i]}
+    _GHQ_ISSUE=${_GHQ_L_ISSUE[i]} _GHQ_ISSUE_URL=${_GHQ_L_URL[i]}
+    _GHQ_LINK="" _GHQ_PROMPT=""
+    # The link is one line; the prompt is everything after it.
+    {
+        IFS= read -r _GHQ_LINK
+        _GHQ_PROMPT=$(cat)
+    } < <(_gh_jq -r --arg r "$_GHQ_REPO" --arg b "$_GHQ_BRANCH" \
+        'first(.[] | select(.repo == $r and .branch == $b)) | (.link // ""), (.prompt // "")' "$2")
+    [ -n "$_GHQ_LINK" ]
 }
 
 _ghqueue_list() {
     local i
-    _ghqueue_read "$1" || return 1
-    [ "${#_GHQ_ENTRIES[@]}" -gt 0 ] || { echo "📭 The session queue is empty."; return 0; }
-    for i in "${!_GHQ_ENTRIES[@]}"; do
-        _ghqueue_parse "${_GHQ_ENTRIES[i]}"
-        _ghqueue_issue
-        printf '%2d. %s  %s%s\n' "$((i + 1))" "$_GHQ_REPO" "$_GHQ_BRANCH" "${_GHQ_ISSUE:+  ($_GHQ_ISSUE)}"
+    _ghqueue_load "$1" || return 1
+    [ "${#_GHQ_L_REPO[@]}" -gt 0 ] || { echo "📭 The session queue is empty."; return 0; }
+    for i in "${!_GHQ_L_REPO[@]}"; do
+        printf '%2d. %s  %s%s\n' "$((i + 1))" "${_GHQ_L_REPO[i]}" "${_GHQ_L_BRANCH[i]}" \
+            "${_GHQ_L_ISSUE[i]:+  (${_GHQ_L_ISSUE[i]})}"
     done
 }
 
+# Usage: _ghqueue_pick <queue>
+#   The list, then the chosen session's details and what to do with it, then
+#   back to the list, until the queue is empty or you quit.
+_ghqueue_pick() {
+    local queue=$1 n i rc text want="" question tui=0 opened=0 dropped=0 shown=0
+    _repos_tui_capable && tui=1
+    _TERM_COLS=$(_repos_term_cols)
+    _PICK_PENDING=""
+    while true; do
+        _ghqueue_load "$queue" || return 1
+        n=${#_GHQ_L_REPO[@]}
+        [ "$n" -gt 0 ] || { echo "📭 The session queue is empty."; break; }
+        shown=1
+
+        _rl_reset
+        _rl_blank
+        _rl_line "🧾 Sessions waiting for review, oldest first"
+        for ((i = 0; i < n; i++)); do
+            printf -v text '%2d. %s  %s%s' "$((i + 1))" "${_GHQ_L_REPO[i]}" "${_GHQ_L_BRANCH[i]}" \
+                "${_GHQ_L_ISSUE[i]:+  (${_GHQ_L_ISSUE[i]})}"
+            _PICK_PATHS[i]="${_GHQ_L_REPO[i]} ${_GHQ_L_BRANCH[i]}"
+            _rl_item "$i" "$text"
+        done
+        # Coming back from a session's details keeps it highlighted.
+        _PICK_WANT=$want want=""
+        _PICK_PROMPT='↑↓ move · Enter or a number for details · q quit  '
+        _repos_pick; rc=$?
+        _PICK_PROMPT=""
+        # The details screen reads its own keys, so the terminal goes back to
+        # normal first. In repos, p pins an entry; here it just picks it.
+        _repos_pick_cleanup
+        _PICK_RAW_ON=0 _PICK_STTY=""
+        [ "$rc" -eq 0 ] && [ "$_PICK_INDEX" -ge 0 ] || break
+
+        if ! _ghqueue_select "$_PICK_INDEX" "$queue"; then
+            echo "⚠️  That session has just left the queue." >&2
+            continue
+        fi
+        _ghqueue_show "$((_PICK_INDEX + 1))" "$n"
+        if [ -n "$_GHQ_FOLDER" ]; then
+            question="Push $_GHQ_BRANCH to origin and open the session?"
+        else
+            question="Open the session?"
+        fi
+        printf '%s [y]es · [d]rop · [b]ack (Backspace) · [q]uit: ' "$question"
+        while _ghqueue_key "$tui"; [ -z "$_GHQ_KEY" ]; do
+            [ "$tui" = 1 ] || printf 'Answer y, d, b or q: '
+        done
+        if [ "$tui" = 1 ]; then
+            case $_GHQ_KEY in y) echo "yes" ;; d) echo "drop" ;; b) echo "back" ;; q) echo "quit" ;; esac
+        fi
+
+        case $_GHQ_KEY in
+            y)
+                if _ghqueue_push && echo "🚀 Opening the session" && _gh_open "$_GHQ_LINK"; then
+                    _ghqueue_remove "$queue"
+                    _ghqueue_mark_opened
+                    opened=$((opened + 1))
+                else
+                    echo "⚠️  Not opened; it stays in the queue." >&2
+                    want="$_GHQ_REPO $_GHQ_BRANCH"
+                fi ;;
+            d)
+                if _ghqueue_remove "$queue"; then
+                    echo "🗑️  Dropped from the queue. The local branch $_GHQ_BRANCH is untouched."
+                    dropped=$((dropped + 1))
+                fi ;;
+            b) want="$_GHQ_REPO $_GHQ_BRANCH" ;;
+            q) break ;;
+        esac
+    done
+    [ "$shown" = 1 ] || return 0
+    echo
+    echo "📋 $opened opened, $dropped dropped, $n still queued"
+}
+
+# Usage: _ghqueue_key <tui>
+#   Reads one answer on the details screen into _GHQ_KEY: y, d, b (back), q,
+#   or "" for anything else. In a terminal (<tui> is 1) a single keypress
+#   answers, and Backspace or Escape mean back. Otherwise it reads a line.
+_ghqueue_key() {
+    local c="" seq="" ch
+    if [ "$1" = 1 ]; then
+        IFS= read -rsn1 -d '' c || c=q
+        if [ "$c" = $'\e' ]; then
+            # Arrows and other keys send Escape followed by more bytes; only
+            # Escape on its own means back.
+            while IFS= read -rsn1 -t 0.05 ch; do
+                seq+=$ch
+                [[ $ch == [A-Za-z~] ]] && break
+            done
+            [ -z "$seq" ] && c=b || c=""
+        fi
+    else
+        IFS= read -r c || c=q
+        c=${c%$'\r'}
+        c=${c:0:1}
+    fi
+    case $c in
+        y|Y) _GHQ_KEY=y ;;
+        d|D) _GHQ_KEY=d ;;
+        b|B|n|N|$'\177'|$'\b') _GHQ_KEY=b ;;
+        q|Q|$'\004') _GHQ_KEY=q ;;
+        *) _GHQ_KEY="" ;;
+    esac
+}
+
 # Usage: _ghqueue_show <position> <total>
-#   Prints what's needed to check the parsed entry before it's pushed: the
-#   issue, the remote, the branch and its commit, whether origin already has
-#   it, the folder, the Copilot mode, the start of the prompt and the link.
+#   Prints what's needed to check the selected session before it's pushed:
+#   the issue, the remote, the branch and its commit, whether origin already
+#   has it, the folder, the Copilot mode, the start of the prompt and the link.
 _ghqueue_show() {
     local f=$_GHQ_FOLDER b=$_GHQ_BRANCH remote head local_sha origin_sha ahead state current i
     local -a lines=()
     printf '\n── %s of %s ' "$1" "$2"; printf '─%.0s' {1..40}; printf '\n'
-    _ghqueue_issue
     if [ -n "$_GHQ_ISSUE" ]; then
         printf '%-9s%s\n' "Issue:" "$_GHQ_ISSUE"
         printf '%-9s%s\n' "" "$_GHQ_ISSUE_URL"
@@ -643,6 +846,9 @@ _ghqueue_show() {
         fi
     fi
     printf '%-9s%s\n' "Mode:" "${_GHQ_MODE:-interactive}"
+    # Shown in local time where date can convert it (GNU date, as in Git Bash).
+    [ -n "$_GHQ_QUEUED" ] && printf '%-9s%s\n' "Queued:" \
+        "$(date -d "$_GHQ_QUEUED" '+%Y-%m-%d %H:%M' 2>/dev/null || printf '%s' "$_GHQ_QUEUED")"
     if [ -n "$_GHQ_PROMPT" ]; then
         mapfile -t lines <<< "$_GHQ_PROMPT"
         for ((i = 0; i < ${#lines[@]} && i < 4; i++)); do
@@ -657,83 +863,31 @@ _ghqueue_show() {
     printf '%-9s%s\n' "Link:" "${_GHQ_LINK:0:100}$( (( ${#_GHQ_LINK} > 100 )) && printf '…')"
 }
 
-# Pushes the parsed entry's branch from its folder. Entries from older
-# versions have no folder; those versions pushed when they built the branch.
+# Pushes the selected session's branch from its folder. Sessions from the
+# first version have no folder; it pushed when it built the branch.
 _ghqueue_push() {
     [ -n "$_GHQ_FOLDER" ] || return 0
     [ -d "$_GHQ_FOLDER" ] || { echo "ghqueue: folder not found: $_GHQ_FOLDER" >&2; return 1; }
     git -C "$_GHQ_FOLDER" push -u origin "$_GHQ_BRANCH"
 }
 
-# Usage: _ghqueue_remove <queue-file> <line>
-#   Removes the first line equal to <line>. Later lines, including any
-#   ghsession appended meanwhile, are kept.
+# Usage: _ghqueue_remove <queue>
+#   Removes the selected session. Sessions ghsession added meanwhile stay.
 _ghqueue_remove() {
-    local queue=$1 tmp rc=0
+    local rc
     _gh_lock ghqueue 10 || { echo "ghqueue: the queue is locked by another process" >&2; return 1; }
-    tmp=$(mktemp) &&
-        GHQ_LINE=$2 awk '{ l = $0; sub(/\r$/, "", l) } !done && l == ENVIRON["GHQ_LINE"] { done = 1; next } 1' "$queue" > "$tmp" &&
-        mv "$tmp" "$queue" || rc=1
+    _gh_json_update "$1" '[]' --arg r "$_GHQ_REPO" --arg b "$_GHQ_BRANCH" \
+        'map(select(.repo != $r or .branch != $b))'
+    rc=$?
     _gh_unlock ghqueue
     return "$rc"
 }
 
-# Marks the task cache issue built as the parsed entry's branch as opened.
+# Marks the task cache issue built as the selected session's branch as opened.
 _ghqueue_mark_opened() {
     [ -f "$BASH_FUNCTIONS_DIR/ghwatch_cache.json" ] || return 0
     _gh_lock ghwatch 30 || { echo "⚠️  ghwatch is busy; ghtasks will still show this issue as built" >&2; return 0; }
     _ghtasks_update --arg r "$_GHQ_REPO" --arg b "$_GHQ_BRANCH" --arg at "$(date -u +%FT%TZ)" \
         '.tasks = ((.tasks // {}) | map_values(if .repo == $r and .branch == $b then .status = "opened" | .updated = $at else . end))'
     _gh_unlock ghwatch
-}
-
-# Usage: _ghqueue_review <queue-file> <only-first>
-#   Goes through the queue oldest first, showing each session and asking
-#   before it pushes the branch and opens the session.
-_ghqueue_review() {
-    local queue=$1 only_first=$2 n i line answer question opened=0 kept=0 dropped=0
-    _ghqueue_read "$queue" || return 1
-    n=${#_GHQ_ENTRIES[@]}
-    [ "$n" -gt 0 ] || { echo "📭 The session queue is empty."; return 0; }
-    for ((i = 0; i < n; i++)); do
-        line=${_GHQ_ENTRIES[i]}
-        _ghqueue_parse "$line"
-        _ghqueue_show "$((i + 1))" "$n"
-        if [ -n "$_GHQ_FOLDER" ]; then
-            question="Push $_GHQ_BRANCH to origin and open the session?"
-        else
-            question="Open the session?"
-        fi
-        while true; do
-            read -r -p "$question [y]es / [n]o, later / [d]rop / [q]uit: " answer || answer=q
-            case ${answer,,} in y|yes|n|no|d|drop|q|quit) break ;; esac
-            echo "Answer y, n, d or q."
-        done
-        case ${answer,,} in
-            y|yes)
-                if _ghqueue_push && echo "🚀 Opening the session" && _gh_open "$_GHQ_LINK"; then
-                    _ghqueue_remove "$queue" "$line"
-                    _ghqueue_mark_opened
-                    opened=$((opened + 1))
-                else
-                    echo "⚠️  Not opened; it stays in the queue." >&2
-                    kept=$((kept + 1))
-                fi ;;
-            n|no)
-                kept=$((kept + 1)) ;;
-            d|drop)
-                _ghqueue_remove "$queue" "$line" &&
-                    echo "🗑️  Dropped from the queue. The local branch $_GHQ_BRANCH is untouched."
-                dropped=$((dropped + 1)) ;;
-            q|quit)
-                kept=$((kept + n - i))
-                break ;;
-        esac
-        if [ "$only_first" = 1 ]; then
-            kept=$((kept + n - i - 1))
-            break
-        fi
-    done
-    echo
-    echo "📋 $opened opened, $dropped dropped, $kept still queued"
 }
