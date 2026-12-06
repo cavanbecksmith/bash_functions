@@ -23,7 +23,7 @@ rai() {
 #   ghsession_queue.json sessions waiting for review, oldest first
 #
 # Needs gh (signed in), jq, and repos/worktree from fn_git.sh.
-# Full guide: docs/github-issue-pipeline.md
+# Guide: docs/github-issue-pipeline.md (details: docs/github-issue-pipeline-reference.md)
 # ===========================================================================
 
 # Usage: urlencode <string>

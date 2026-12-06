@@ -1,172 +1,163 @@
-# GitHub issue pipeline
+# GitHub issues to Copilot sessions
 
-The pipeline in `fn_ai.sh` turns GitHub issues assigned to you into Copilot app sessions. Each issue gets its own local branch and a place in a queue. You pick sessions from the queue like a to-do list, and nothing is pushed until you say yes to it there.
+When a GitHub issue is assigned to you, this makes a branch for it on your computer and adds it to a to-do list. You pick from the list, check the details, and say yes. Only then is the branch pushed and opened in the Copilot app.
 
-```mermaid
-flowchart LR
-    A[Issue assigned to you] --> B[ghwatch notices it]
-    B --> C[Label sets the branch name<br/>Issue text becomes the prompt]
-    C --> D[ghsession builds the branch locally]
-    D --> E[(Queued for review)]
-    E --> F[Pick a session in ghqueue<br/>to see its details]
-    F -->|yes| G[Push the branch<br/>and open it in Copilot]
-    F -->|back / drop| E
-```
+For everything in more detail, see the [reference](github-issue-pipeline-reference.md).
 
-## How it works
+## Install
 
-1. **Watch.** `ghwatch` checks each repo in `ghwatch.json` for open issues assigned to you. Pull requests are skipped.
-2. **Check for new issues.** Each issue is looked up in the task cache (`ghwatch_cache.json`). Any issue that hasn't been built yet is new, including ones assigned before you started watching the repo. Issues already built, opened or failed are skipped.
-3. **Plan.** The issue's label picks the branch name (see the table below). The issue's title, link and body become the Copilot prompt. Bodies longer than 1500 characters are cut, and the link stays in the prompt so the full text is always reachable.
-4. **Build.** `ghsession` finds the repo's checkout and creates the branch in one of two ways, depending on how the repo is laid out (see [Checkout layouts](#checkout-layouts)):
-   - **Worktree:** `git pull` → `worktree add <branch> --nested` → move into the new worktree
-   - **Single:** `git switch <base>` → `git pull` → `git switch -c <branch>`
+You need this repo loaded in your shell (through `bash.sh`), and a computer with the Copilot app installed.
 
-   It stops if the checkout has uncommitted changes, or the branch already exists locally or on GitHub.
-5. **Record.** The cache marks the issue as built, or failed with the error. Issues that are closed or unassigned are removed from the cache.
-6. **Queue.** The session is added to the end of `ghsession_queue.json`, with the branch's folder, base, mode, prompt and link. Nothing has been pushed yet.
-7. **Review.** `ghqueue` opens a picker over the queue, oldest first. Choosing a session shows its details, then asks before pushing the branch and opening the session (see [Reviewing the queue](#reviewing-the-queue)).
+1. **Sign in to GitHub** with the GitHub CLI:
 
-| Label | Branch |
-|---|---|
-| `bug`, `defect`, `regression` | `fix/<number>-<title>` |
-| `enhancement`, `feature`, `feature request` | `feat/<number>-<title>` |
-| `documentation`, `docs` | `docs/<number>-<title>` |
-| `chore`, `refactor`, `maintenance` | `chore/<number>-<title>` |
-| anything else | `task/<number>-<title>` |
+   ```bash
+   gh auth login
+   ```
 
-Set `"branch_number": false` on a repo in `ghwatch.json` to leave the number out: `fix/<title>`. The second entry in `ghwatch.example.json` shows this. If the title has no letters or digits to use, the number is kept so the branch still has a name.
+2. **Get jq**, if you don't have it yet:
 
-The first matching row wins, so an issue labelled both `bug` and `enhancement` becomes `fix/`.
+   ```bash
+   jq_install
+   ```
 
-## Commands
+3. **Register each repo's clone** with `repos`, so the pipeline can find it. Pick one:
+
+   ```bash
+   gclone https://github.com/you/widget              # new clone in ~/repos/widget
+   gclone https://github.com/you/widget widget/main  # new clone, worktree style: ~/repos/widget/main
+   cd ~/code/widget && repoadd                       # a clone you already have
+   ```
+
+   With the worktree style, each issue gets its own folder next to `main`. Otherwise the branches are made in the one folder.
+
+4. **List the repos to watch.** Copy the example file and edit it:
+
+   ```bash
+   cd "$BASH_FUNCTIONS_DIR"
+   cp ghwatch.example.json ghwatch.json
+   ```
+
+   ```json
+   [
+   	{ "repo": "you/widget" },
+   	{ "repo": "you/other-repo", "branch_number": false }
+   ]
+   ```
+
+   Each entry needs only `repo`. You can also add:
+
+   | Field | What it does | Default |
+   |---|---|---|
+   | `base` | The branch new work starts from | `main` |
+   | `mode` | How Copilot starts: `interactive`, `plan` or `autopilot` | `interactive` |
+   | `branch_number` | Put the issue number in the branch name (`fix/12-login-bug`) | `true` |
+   | `project` | The clone's folder name, if it's not the repo's name | the repo's name |
+
+5. **On Linux,** set up the app link once (see [below](#linux-let-links-open-the-app)).
+
+6. **Check it** without changing anything:
+
+   ```bash
+   ghwatch --dry-run
+   ```
+
+   It lists the branches it would make for the issues assigned to you.
+
+## Use
+
+1. **Assign an issue to yourself** on GitHub. Its label picks the start of the branch name: `bug` makes `fix/…`, `enhancement` makes `feat/…`, and no label makes `task/…`. The [reference](github-issue-pipeline-reference.md#how-it-works) lists the rest.
+
+2. **Let it check for issues.** Leave this running in a spare terminal:
+
+   ```bash
+   ghwatch --watch
+   ```
+
+   It checks every 5 minutes. Each new issue gets a branch and goes on the to-do list. Nothing is pushed.
+
+3. **Go through the to-do list:**
+
+   ```bash
+   ghqueue
+   ```
+
+   Move with the arrow keys, or type a number, and press Enter to see a session's details. Then press:
+
+   | Key | What happens |
+   |---|---|
+   | `y` | Push the branch and open the session in Copilot |
+   | `d` | Take it off the list (the branch stays on your computer) |
+   | Backspace | Go back to the list |
+   | `q` | Stop |
+
+### Other commands
 
 | Command | What it does |
 |---|---|
-| `ghwatch [--watch [seconds]] [--retry] [--dry-run]` | Checks for new assigned issues and builds a local branch for each one |
-| `ghissue <owner/repo> <number>` | Builds one issue by hand, then leaves you in the new branch's folder |
-| `ghsession <project> <base> <branch> [prompt] [mode]` | Builds a local branch and queues its session, without needing an issue |
-| `ghtasks` | Lists the cached issues with their branch and status: built (local, queued), opened (pushed and opened) or failed (with the error) |
-| `ghqueue [list]` | Opens a picker over the queue to review sessions one at a time, or just prints it with `list` |
+| `ghwatch` | Check for new issues once |
+| `ghtasks` | Show every issue it's tracking, and what happened to each |
+| `ghqueue list` | Print the to-do list |
+| `ghissue you/widget 12` | Build issue 12 straight away |
 
-## Setup
+## Linux: let links open the app
 
-1. Sign in to the GitHub CLI: `gh auth login`.
-2. Copy `ghwatch.example.json` to `ghwatch.json` and list the repos to watch. Each repo's checkout also needs to be registered with `repos` (`gclone` or `repoadd`); see [Checkout layouts](#checkout-layouts).
+`ghqueue` opens a session by handing a `ghapp://` link to `xdg-open`. Your desktop then needs to know which app opens those links. Apps installed from a `.deb`, `.rpm` or Flatpak usually set this up themselves. An AppImage doesn't, so you set it up once.
 
-   | Field | Meaning | Default |
-   |---|---|---|
-   | `repo` | `owner/name` on GitHub | required |
-   | `project` | The checkout's folder name, or a longer path ending such as `repos/widget` | the repo's name |
-   | `base` | The branch new work starts from | `main` |
-   | `mode` | Copilot mode: `interactive`, `plan` or `autopilot` | `interactive` |
-   | `branch_number` | Put the issue number in branch names | `true` |
+First check whether it's already set up:
 
-3. Run `ghwatch --dry-run` to see what it would do, then run `ghwatch` once.
-
-Every open issue assigned to you gets a branch, including issues that were assigned before you added the repo. If a repo has a lot of them, the dry run shows each branch it would make.
-
-## Checkout layouts
-
-`ghsession` works out the layout from the folders registered with `repos` (`repos.json` and `worktrees.json`):
-
-| Layout | Registered folder | Where new branches go | Set up with |
-|---|---|---|---|
-| Worktree | ends in `<project>/<base>`, e.g. `~/repos/widget/main` | a new worktree beside it, e.g. `~/repos/widget/fix/login-crash` | `gclone <url> widget/main` |
-| Single | ends in `<project>`, e.g. `~/repos/widget` | the same folder, switched with `git switch -c` | `gclone <url>`, or `repoadd` on an existing clone |
-
-The worktree layout is checked first. Folders are matched on whole names at the end of the path, so `widget` doesn't match `old-widget`. If more than one registered folder matches, for example `~/widget` and `~/repos/widget`, the build stops and lists them. Set `project` to a longer ending such as `repos/widget` to pick one.
-
-With the single layout, every build switches that folder to the new branch, and it stays there afterwards. The next build switches it back to `base` first, so it fails while you have uncommitted work in that folder. Use the worktree layout if you also work in the repo yourself.
-
-## Reviewing the queue
-
-`ghqueue` opens a picker over the sessions waiting for review, oldest first:
-
-```
-🧾 Sessions waiting for review, oldest first
- 1. your-user/widget  fix/12-login-crashes-on-safari  (#12 Login crashes on Safari)
- 2. your-user/widget  feat/14-dark-mode  (#14 Dark mode)
-↑↓ move · Enter or a number for details · q quit
+```bash
+xdg-mime query default x-scheme-handler/ghapp
 ```
 
-Move with the arrow keys, or type a session's number, and press Enter to see its details:
+If that prints a name ending in `.desktop`, you're done. If it prints nothing:
 
-```
-── 1 of 2 ────────────────────────────────────────
-Issue:   #12 Login crashes on Safari
-         https://github.com/your-user/widget/issues/12
-Repo:    your-user/widget
-Remote:  https://github.com/your-user/widget.git
-Branch:  fix/12-login-crashes-on-safari  at 1a2b3c4 Merge pull request #11
-         0 commit(s) ahead of main, not on origin yet
-Folder:  /c/Users/you/repos/widget/fix/12-login-crashes-on-safari
-Mode:    interactive
-Queued:  2026-12-05 14:31
-Prompt:  Fix the bug described in GitHub issue #12 in your-user/widget: Login crashes on Safari
-         https://github.com/your-user/widget/issues/12
-         (6 more lines)
-Link:    ghapp://session/new?repo=your-user%2Fwidget&branch=fix%2F12-login-crashes-on-safari&mode=…
-Push fix/12-login-crashes-on-safari to origin and open the session? [y]es · [d]rop · [b]ack (Backspace) · [q]uit:
-```
+1. **Keep the AppImage somewhere it'll stay,** such as `~/Applications`, and make it runnable:
 
-| Answer | What happens |
+   ```bash
+   chmod +x ~/Applications/YourApp.AppImage
+   ```
+
+2. **Tell your desktop about it.** Change the `Exec=` path to your AppImage's:
+
+   ```bash
+   mkdir -p ~/.local/share/applications
+   cat > ~/.local/share/applications/ghapp-handler.desktop <<EOF
+   [Desktop Entry]
+   Type=Application
+   Name=Copilot sessions (ghapp links)
+   Exec=$HOME/Applications/YourApp.AppImage %u
+   MimeType=x-scheme-handler/ghapp;
+   NoDisplay=true
+   EOF
+   ```
+
+   `%u` is where the link is passed to the app. If the path has spaces, put it in double quotes on the `Exec=` line.
+
+3. **Make it the app for `ghapp://` links:**
+
+   ```bash
+   update-desktop-database ~/.local/share/applications
+   xdg-mime default ghapp-handler.desktop x-scheme-handler/ghapp
+   ```
+
+4. **Test it.** This should start the app:
+
+   ```bash
+   xdg-open 'ghapp://session/new?repo=you%2Fwidget&branch=main&mode=interactive'
+   ```
+
+If you move or rename the AppImage, change the `Exec=` line to match.
+
+## If something goes wrong
+
+| What you see | What to do |
 |---|---|
-| `y` | Pushes the branch from its folder (`git push -u origin <branch>`), then opens the session and removes it from the queue. If the push or the open fails, it stays queued. |
-| `d` | Removes it from the queue. The local branch stays. |
-| Backspace, `b` or Escape | Goes back to the list, with the same session still highlighted. It stays queued. |
-| `q` | Stops; everything left stays queued. |
+| An issue never gets a branch | Check it's assigned to you and its repo is in `ghwatch.json`, then run `ghwatch --dry-run` |
+| `could not list issues: HTTP 404` | GitHub can't see the repo with your login. For a private repo, run `gh auth refresh -s repo` |
+| `no checkout registered with repos` | Register the clone: `cd` into it and run `repoadd` |
+| `has uncommitted changes` | Commit or stash your work in that clone, then run `ghwatch --retry` |
+| `already exists` | That branch is already there. Delete it, then run `ghwatch --retry`: with the worktree style, `wtr <branch>` from the `main` folder; otherwise `git switch main && git branch -D <branch>` |
+| `isn't valid` | One of the files in `$BASH_FUNCTIONS_DIR` was edited by hand. Fix the line it names, or delete the file |
+| The session doesn't open on Linux | Follow [Linux: let links open the app](#linux-let-links-open-the-app) |
 
-After `y` or `d` you're back at the list, until the queue is empty or you quit. A key answers straight away, without Enter. In a terminal that can't show the picker, or with `REPOS_TUI=0`, you type the session's number and your answer, each followed by Enter, and `b` goes back.
-
-Warnings appear in the details when something looks wrong: the folder or branch is missing, origin already has the branch at a different commit, or origin can't be reached.
-
-## Running it
-
-- `ghwatch --watch` checks every 5 minutes until you press Ctrl-C. For every 2 minutes, use `ghwatch --watch 120`. Leave it running in a spare terminal tab.
-- Sessions are never pushed or opened automatically. Work through them with `ghqueue` when you're ready.
-- `ghwatch` returns non-zero when a build fails or a repo can't be checked.
-
-Opening a session only hands its link to the operating system (`Start-Process` on Windows, `xdg-open` or `open` elsewhere). The Copilot app decides what happens next. A session leaves the queue once the push and the open command both succeed, even if the app didn't start a session.
-
-## Files
-
-All of these live in `$BASH_FUNCTIONS_DIR` and are gitignored.
-
-| File | Holds |
-|---|---|
-| `ghwatch.json` | The repos to watch |
-| `ghwatch_cache.json` | The open issues assigned to you, and what was done with each |
-| `ghsession_queue.json` | Sessions waiting for review, oldest first (see below) |
-| `.ghwatch.lock`, `.ghqueue.lock` | Locks that stop two runs from working on the same thing at once |
-
-Each session in `ghsession_queue.json` looks like this:
-
-```json
-{
-	"repo": "your-user/widget",
-	"branch": "fix/12-login-crashes-on-safari",
-	"base": "main",
-	"folder": "/c/Users/you/repos/widget/fix/12-login-crashes-on-safari",
-	"mode": "interactive",
-	"prompt": "Fix the bug described in GitHub issue #12 in your-user/widget: …",
-	"link": "ghapp://session/new?repo=your-user%2Fwidget&branch=…",
-	"queued": "2026-12-05T14:31:07Z"
-}
-```
-
-`folder` is where the branch is pushed from, and `link` is what opens the session. Earlier versions kept the queue as lines of text in `ghsession_queue.txt`. The first `ghqueue` or `ghsession` after updating moves those sessions to the front of `ghsession_queue.json` and deletes the text file.
-
-## Things to know
-
-- **Failed issues aren't retried automatically.** Fix the cause, then run `ghwatch --retry`.
-- **A half-finished build leaves things behind.** If a build stops after creating the branch, that branch makes every later attempt fail with "already exists". Remove it, then retry:
-  - Worktree layout: `wtr <branch>` from the base checkout
-  - Single layout: `git switch <base> && git branch -D <branch>`
-- **Dropping a session keeps its branch.** `d` only removes it from the queue. Delete the branch the same way as above if you don't want it.
-- **Without the issue number, matching titles collide.** With `"branch_number": false`, two issues titled the same get the same branch name, and the second fails with "already exists".
-- **A returning issue is treated as new.** If an issue is closed or unassigned and later comes back, it's built again. That attempt fails if its old branch still exists.
-- **Adding a repo to `ghwatch.json` later** builds a branch for every issue already assigned to you there.
-- **Editing the cache or the queue by hand.** If `ghwatch_cache.json` or `ghsession_queue.json` stops being valid JSON, for example because a comma was left before a closing `}` or `]`, every command stops and names the broken line. Fix that line, or delete the file to start over. Starting over on the cache treats every issue assigned to you as new, so the ones already built fail with "already exists". Starting over on the queue empties it; the branches stay on your machine.
-- **`ghissue` runs in your shell.** It leaves you in the new branch's folder. `ghwatch` runs each build separately, so your terminal stays where it was.
-- **Issue text becomes Copilot's instructions.** Anyone whose issue gets assigned to you is writing part of that session's prompt. Use `interactive` or `plan` rather than `autopilot` for repos where other people file issues.
+`ghtasks` shows the last error for any issue that failed.
