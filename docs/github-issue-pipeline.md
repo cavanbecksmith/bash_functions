@@ -98,7 +98,7 @@ You need this repo loaded in your shell (through `bash.sh`), and a computer with
 | `ghtasks` | Show every issue it's tracking, and what happened to each |
 | `ghqueue list` | Print the to-do list |
 | `ghissue you/widget 12` | Build issue 12 straight away |
-| `ghcopilot open` | Open the branch you're on in a Copilot session. It must be on GitHub already |
+| `ghcopilot open` | Open the branch you're on in a Copilot session. It must be on GitHub already. Add `--local` to skip that check and just open it |
 
 ## Linux: let links open the app
 

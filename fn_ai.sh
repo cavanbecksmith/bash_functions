@@ -287,7 +287,7 @@ ghsession() {
 # ---------------------------------------------------------------------------
 
 # Usage: ghcopilot <command>
-#   open   open the branch you're on in a Copilot app session
+#   open [--local]  open the branch you're on in a Copilot app session
 #   help   show the help; so does no command, -h or --help
 ghcopilot() {
     case ${1:-} in
@@ -309,25 +309,42 @@ _ghcopilot_help() {
 Usage: ghcopilot <command>
 
 Commands:
-  open   Open the branch you're on in a Copilot app session. The branch must
+  open [--local]
+         Open the branch you're on in a Copilot app session. The branch must
          be on GitHub. It shows the repo and branch, with links, first.
+         --local skips all of that and just opens the session link, without
+         contacting GitHub.
   help   Show this help
 EOF
 }
 
-# Usage: _ghcopilot_open
+# Usage: _ghcopilot_open [--local]
 #   Opens the current folder's branch in a Copilot app session, in
 #   interactive mode. Fails, and opens nothing, unless the branch is on
 #   GitHub. The session works from GitHub's copy, so it warns when that
 #   differs from the local branch or there are uncommitted changes.
+#   --local only builds the link and opens it. The repo and branch names
+#   come from local git config, so the remote isn't contacted at all.
 _ghcopilot_open() {
-    local branch local_sha origin_sha="" sha ref heads rc n part web_branch=""
+    local local_only=0 branch local_sha origin_sha="" sha ref heads rc n part web_branch=""
     local -a parts=()
-    [ "$#" -eq 0 ] || { echo "usage: ghcopilot open" >&2; return 1; }
+    while [ "$#" -gt 0 ]; do
+        case $1 in
+            --local) local_only=1 ;;
+            *) echo "usage: ghcopilot open [--local]" >&2; return 1 ;;
+        esac
+        shift
+    done
     git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo "ghcopilot: $PWD is not inside a git repo" >&2; return 1; }
     branch=$(git branch --show-current)
     [ -n "$branch" ] || { echo "ghcopilot: not on a branch (detached HEAD). Switch to one first." >&2; return 1; }
     _gh_origin_repo ghcopilot || return 1
+
+    if [ "$local_only" = 1 ]; then
+        echo "🚀 Opening $_GH_REPO $branch in a Copilot session"
+        _gh_open "$(_ghsession_link "$_GH_REPO" "$branch" interactive)"
+        return
+    fi
 
     heads=$(git ls-remote --heads origin "refs/heads/$branch"); rc=$?
     [ "$rc" -eq 0 ] || { echo "ghcopilot: couldn't reach origin to check $branch" >&2; return 1; }
