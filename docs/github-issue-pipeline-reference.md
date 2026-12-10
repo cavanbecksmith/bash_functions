@@ -50,6 +50,7 @@ The first matching row wins, so an issue labelled both `bug` and `enhancement` b
 | `ghsession <project> <base> <branch> [prompt] [mode]` | Builds a local branch and queues its session, without needing an issue |
 | `ghtasks` | Lists the cached issues with their branch and status: built (local, queued), opened (pushed and opened) or failed (with the error) |
 | `ghqueue [list]` | Opens a picker over the queue to review sessions one at a time, or just prints it with `list` |
+| `ghcopilot open` | Opens the branch you're on in a Copilot session, without the queue. It fails unless the branch is on GitHub, and first shows the repo and branch with links, warning if GitHub's copy differs from yours or you have uncommitted changes. `ghcopilot` on its own lists its commands |
 
 ## Configuration
 

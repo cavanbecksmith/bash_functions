@@ -16,6 +16,8 @@ rai() {
 #   ghqueue    A picker over the queue: choose a session to see its details,
 #              then push its branch and open it, drop it, or go back.
 #   ghtasks    Lists the task cache.
+#   ghcopilot  Copilot app commands. ghcopilot open opens the branch you're
+#              on in a session, once it's on GitHub.
 #
 # Files in $BASH_FUNCTIONS_DIR, all gitignored:
 #   ghwatch.json         repos to watch (start from ghwatch.example.json)
@@ -158,6 +160,26 @@ _ghsession_find() {
     esac
 }
 
+# Usage: _gh_origin_repo <caller>
+#   Sets _GH_REPO to the owner/name of the current repo's origin on GitHub.
+#   Fails, with a message starting "<caller>:", when there's no origin or it
+#   isn't a GitHub repo.
+_gh_origin_repo() {
+    local url
+    _GH_REPO=""
+    url=$(git remote get-url origin 2>/dev/null) || { echo "$1: this repo has no remote called origin" >&2; return 1; }
+    _GH_REPO=$(sed -E 's#/?$##; s#\.git$##; s#.*github\.com[:/]##' <<< "$url")
+    [[ $_GH_REPO =~ ^[^/]+/[^/]+$ ]] || { echo "$1: origin is not a GitHub repo: $url" >&2; _GH_REPO=""; return 1; }
+}
+
+# Usage: _ghsession_link <owner/repo> <branch> <mode> [prompt]
+#   Prints the Copilot app link that opens a session on <branch>.
+_ghsession_link() {
+    local link="ghapp://session/new?repo=$(urlencode "$1")&branch=$(urlencode "$2")&mode=$3"
+    [[ -n ${4:-} ]] && link+="&prompt=$(urlencode "$4")"
+    printf '%s\n' "$link"
+}
+
 # Usage: ghsession <project> <base-branch> <new-branch> [prompt] [mode]
 #   1. finds the checkout (see above) and changes to it; stops if there is
 #      none or it has uncommitted changes
@@ -173,7 +195,7 @@ ghsession() {
     local usage="usage: ghsession <project> <base-branch> <new-branch> [prompt] [mode]"
     [[ $# -ge 3 ]] || { echo "$usage" >&2; return 1; }
     local project=${1%/} base=$2 tip=$3 prompt=${4:-} mode=${5:-interactive}
-    local queue url repo link rc layout=""
+    local queue repo link rc layout=""
     queue=$(_ghqueue_path)
 
     case $mode in interactive|plan|autopilot) ;; *) echo "ghsession: mode must be interactive, plan or autopilot" >&2; return 1 ;; esac
@@ -207,9 +229,8 @@ ghsession() {
         [[ $(git branch --show-current 2>/dev/null) == "$base" ]] || { echo "ghsession: $PWD is not on branch '$base'" >&2; return 1; }
     fi
 
-    url=$(git remote get-url origin) || return 1
-    repo=$(sed -E 's#/?$##; s#\.git$##; s#.*github\.com[:/]##' <<< "$url")
-    [[ $repo =~ ^[^/]+/[^/]+$ ]] || { echo "ghsession: origin is not a GitHub repo: $url" >&2; return 1; }
+    _gh_origin_repo ghsession || return 1
+    repo=$_GH_REPO
 
     # 2. Refuse a branch that already exists here or on origin before touching
     #    anything; worktree add would quietly check it out instead.
@@ -241,8 +262,7 @@ ghsession() {
     #    to push from. The lock keeps ghqueue from rewriting the queue while
     #    this adds to it. The prompt and link go through the environment:
     #    they can be long and span lines.
-    link="ghapp://session/new?repo=$(urlencode "$repo")&branch=$(urlencode "$tip")&mode=$mode"
-    [[ -n $prompt ]] && link+="&prompt=$(urlencode "$prompt")"
+    link=$(_ghsession_link "$repo" "$tip" "$mode" "$prompt")
     _gh_lock ghqueue 10 || {
         echo "ghsession: the queue is locked, so $tip was built but not queued. Push it and open this link yourself: $link" >&2
         return 1
@@ -260,6 +280,93 @@ ghsession() {
         return 1
     }
     echo "🧾 Queued for review. Run ghqueue to push $tip and open the session."
+}
+
+# ---------------------------------------------------------------------------
+# Copilot app
+# ---------------------------------------------------------------------------
+
+# Usage: ghcopilot <command>
+#   open   open the branch you're on in a Copilot app session
+#   help   show the help; so does no command, -h or --help
+ghcopilot() {
+    case ${1:-} in
+        open) shift; _ghcopilot_open "$@" ;;
+        help|-h|--help) _ghcopilot_help ;;
+        "") _ghcopilot_help; return 1 ;;
+        *)
+            echo "ghcopilot: unknown command: $1" >&2
+            echo
+            _ghcopilot_help
+            return 1 ;;
+    esac
+}
+
+# The help for ghcopilot and all of its commands. Add a line here for each
+# new command.
+_ghcopilot_help() {
+    cat <<'EOF'
+Usage: ghcopilot <command>
+
+Commands:
+  open   Open the branch you're on in a Copilot app session. The branch must
+         be on GitHub. It shows the repo and branch, with links, first.
+  help   Show this help
+EOF
+}
+
+# Usage: _ghcopilot_open
+#   Opens the current folder's branch in a Copilot app session, in
+#   interactive mode. Fails, and opens nothing, unless the branch is on
+#   GitHub. The session works from GitHub's copy, so it warns when that
+#   differs from the local branch or there are uncommitted changes.
+_ghcopilot_open() {
+    local branch local_sha origin_sha="" sha ref heads rc n part web_branch=""
+    local -a parts=()
+    [ "$#" -eq 0 ] || { echo "usage: ghcopilot open" >&2; return 1; }
+    git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo "ghcopilot: $PWD is not inside a git repo" >&2; return 1; }
+    branch=$(git branch --show-current)
+    [ -n "$branch" ] || { echo "ghcopilot: not on a branch (detached HEAD). Switch to one first." >&2; return 1; }
+    _gh_origin_repo ghcopilot || return 1
+
+    heads=$(git ls-remote --heads origin "refs/heads/$branch"); rc=$?
+    [ "$rc" -eq 0 ] || { echo "ghcopilot: couldn't reach origin to check $branch" >&2; return 1; }
+    # ls-remote matches the end of a ref name, so look for this exact one.
+    while IFS=$'\t' read -r sha ref; do
+        [ "$ref" = "refs/heads/$branch" ] && origin_sha=$sha
+    done <<< "$heads"
+    [ -n "$origin_sha" ] || { echo "ghcopilot: $branch isn't on GitHub yet. Push it first: git push -u origin $branch" >&2; return 1; }
+
+    # Each part of the branch name is encoded for the GitHub link, so a name
+    # with # or % in it still points at the branch.
+    IFS=/ read -ra parts <<< "$branch"
+    for part in "${parts[@]}"; do web_branch+="/$(urlencode "$part")"; done
+
+    local_sha=$(git rev-parse HEAD)
+    printf '%-9s%s\n' "Repo:" "$_GH_REPO"
+    printf '%-9s%s\n' "" "https://github.com/$_GH_REPO"
+    printf '%-9s%s  at %s\n' "Branch:" "$branch" "$(git log -1 --format='%h %s')"
+    printf '%-9s%s\n' "" "https://github.com/$_GH_REPO/tree${web_branch}"
+    if [ "$origin_sha" = "$local_sha" ]; then
+        printf '%-9s%s\n' "GitHub:" "same commit as here"
+    elif git merge-base --is-ancestor "$origin_sha" HEAD 2>/dev/null; then
+        n=$(git rev-list --count "$origin_sha..HEAD")
+        printf '%-9s%s\n' "GitHub:" "⚠️ $n commit(s) here aren't on GitHub yet, so the session won't have them"
+    elif git merge-base --is-ancestor HEAD "$origin_sha" 2>/dev/null; then
+        n=$(git rev-list --count "HEAD..$origin_sha")
+        printf '%-9s%s\n' "GitHub:" "⚠️ has $n newer commit(s) than here. The session starts from GitHub's copy."
+    else
+        printf '%-9s%s\n' "GitHub:" "⚠️ at ${origin_sha:0:7}, not ${local_sha:0:7}. The session uses GitHub's copy."
+    fi
+    if [ -n "$(git status --porcelain)" ]; then
+        printf '%-9s%s\n' "Folder:" "$PWD  ⚠️ has uncommitted changes, which the session won't have"
+    else
+        printf '%-9s%s\n' "Folder:" "$PWD"
+    fi
+    printf '%-9s%s\n' "Mode:" "interactive"
+
+    echo "🚀 Opening the session"
+    _gh_open "$(_ghsession_link "$_GH_REPO" "$branch" interactive)"
 }
 
 # ---------------------------------------------------------------------------
